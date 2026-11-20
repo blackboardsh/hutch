@@ -77,7 +77,7 @@ const windows_api = if (builtin.os.tag == .windows) struct {
     }
 } else struct {};
 
-pub fn embed(allocator: std.mem.Allocator, executable_path: []const u8, ico: []const u8) !void {
+pub fn embed(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8, ico: []const u8) !void {
     if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
 
     const images = try parse(allocator, ico);
@@ -86,6 +86,13 @@ pub fn embed(allocator: std.mem.Allocator, executable_path: []const u8, ico: []c
     defer allocator.free(group);
     const path_utf16 = try std.unicode.utf8ToUtf16LeAllocZ(allocator, executable_path);
     defer allocator.free(path_utf16);
+
+    // Resource updates invalidate Authenticode. Windows can move or discard
+    // the certificate while leaving its old file offset in the PE header
+    // (notably in Bun), which makes subsequent SignTool signing fail with
+    // ERROR_BAD_EXE_FORMAT. Clear only the directory entry before rewriting
+    // resources; never truncate executable overlays or runtime payloads.
+    try clearAuthenticodeDirectory(io, executable_path);
 
     const update = windows_api.BeginUpdateResourceW(path_utf16.ptr, .FALSE) orelse
         return error.BeginResourceUpdateFailed;
@@ -117,6 +124,35 @@ pub fn embed(allocator: std.mem.Allocator, executable_path: []const u8, ico: []c
     const committed = windows_api.EndUpdateResourceW(update, .FALSE).toBool();
     update_ended = true;
     if (!committed) return error.EndResourceUpdateFailed;
+}
+
+pub fn clearAuthenticodeDirectory(io: std.Io, path: []const u8) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write, .follow_symlinks = false });
+    defer file.close(io);
+    var dos: [64]u8 = undefined;
+    if (try file.readPositionalAll(io, &dos, 0) != dos.len or !std.mem.eql(u8, dos[0..2], "MZ")) return error.InvalidPeHeader;
+    const pe_offset: u64 = readU32Little(&dos, 60);
+    if (pe_offset < dos.len) return error.InvalidPeHeader;
+    var pe: [26]u8 = undefined;
+    if (try file.readPositionalAll(io, &pe, pe_offset) != pe.len or !std.mem.eql(u8, pe[0..4], "PE\x00\x00")) return error.InvalidPeHeader;
+    const optional_size = readU16Little(&pe, 20);
+    const directory_start: u64 = switch (readU16Little(&pe, 24)) {
+        0x10b => 96,
+        0x20b => 112,
+        else => return error.InvalidPeHeader,
+    };
+    // IMAGE_DIRECTORY_ENTRY_SECURITY is entry four and contains a file
+    // offset, unlike the RVAs in other data-directory entries.
+    if (optional_size < directory_start) return error.InvalidPeHeader;
+    var count_bytes: [4]u8 = undefined;
+    if (try file.readPositionalAll(io, &count_bytes, pe_offset + 24 + directory_start - 4) != 4) return error.InvalidPeHeader;
+    if (readU32Little(&count_bytes, 0) <= 4) return;
+    if (optional_size < directory_start + 5 * 8) return error.InvalidPeHeader;
+    const directory_offset = pe_offset + 24 + directory_start + 4 * 8;
+    var old_entry: [8]u8 = undefined;
+    if (try file.readPositionalAll(io, &old_entry, directory_offset) != old_entry.len) return error.InvalidPeHeader;
+    if (std.mem.allEqual(u8, &old_entry, 0)) return;
+    try file.writePositionalAll(io, &@as([8]u8, @splat(0)), directory_offset);
 }
 
 pub fn icoFromPng(allocator: std.mem.Allocator, png: []const u8) ![]u8 {
@@ -303,7 +339,7 @@ test "Windows resource writer embeds icons into a PE fixture" {
 
     const ico = try testIco(allocator);
     defer allocator.free(ico);
-    try embed(allocator, fixture_path, ico);
+    try embed(io, allocator, fixture_path, ico);
 
     const fixture_utf16 = try std.unicode.utf8ToUtf16LeAllocZ(allocator, fixture_path);
     defer allocator.free(fixture_utf16);
@@ -333,4 +369,34 @@ test "Windows resource writer embeds icons into a PE fixture" {
         windows_api.default_icon_language,
     ) orelse return error.IconGroupResourceNotFound;
     try std.testing.expectEqual(@as(u32, 20), windows_api.SizeofResource(module, group_resource));
+}
+
+test "resource mutation clears stale PE signatures without truncating overlays" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u16{ 0x10b, 0x20b }) |magic| {
+        var bytes: [512]u8 = @splat(0);
+        @memcpy(bytes[0..2], "MZ");
+        writeU32Little(&bytes, 60, 64);
+        @memcpy(bytes[64..68], "PE\x00\x00");
+        writeU16Little(&bytes, 84, 224);
+        writeU16Little(&bytes, 88, magic);
+        const directories: usize = 88 + @as(usize, if (magic == 0x10b) 96 else 112);
+        writeU32Little(&bytes, directories - 4, 16);
+        const certificate_entry = directories + 4 * 8;
+        writeU32Little(&bytes, certificate_entry, 0xffff_ff00);
+        writeU32Little(&bytes, certificate_entry + 4, 100);
+        @memcpy(bytes[480..], "runtime payload must be retained");
+        try tmp.dir.writeFile(io, .{ .sub_path = "stale.exe", .data = &bytes });
+        const path = try tmp.dir.realPathFileAlloc(io, "stale.exe", allocator);
+        defer allocator.free(path);
+        try clearAuthenticodeDirectory(io, path);
+        const after = try tmp.dir.readFileAlloc(io, "stale.exe", allocator, .limited(1024));
+        defer allocator.free(after);
+        @memset(bytes[certificate_entry .. certificate_entry + 8], 0);
+        try std.testing.expectEqualSlices(u8, &bytes, after);
+        try clearAuthenticodeDirectory(io, path);
+    }
 }

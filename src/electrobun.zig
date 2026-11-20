@@ -13,6 +13,7 @@ const release_store = @import("release_store.zig");
 const terminal_ui = @import("terminal_ui.zig");
 const toolchain_store = @import("toolchain_store.zig");
 const windows_icon = @import("windows_icon.zig");
+const windows_signing = @import("windows_signing.zig");
 const runtime_resolver = @import("runtime_resolver.zig");
 const config_runtime = @import("config_runtime.zig");
 const hutch_release = @import("version.zig");
@@ -1222,6 +1223,12 @@ fn runBuild(ctx: *const Context, config: CommandContext) !void {
 }
 
 fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
+    if (try windowsSigningConfig(ctx, config)) |signing| {
+        windows_signing.preflight(windowsSigningRuntime(ctx), signing) catch |err| {
+            ctx.writeStderr("hutch electrobun: Windows signing prerequisites failed: {t}. Install Windows SDK SignTool or set ELECTROBUN_WINDOWS_SIGNTOOL; Azure also needs ELECTROBUN_WINDOWS_SIGNING_DLIB.\n", .{err});
+            return err;
+        };
+    }
     const build_root = try buildOutputRoot(ctx, config);
     try recreateDirWithin(ctx, ctx.project_root, build_root);
 
@@ -1335,6 +1342,10 @@ fn prepareRelease(ctx: *const Context, config: CommandContext) !ReleaseState {
         if (shouldNotarize(ctx, config)) {
             try notarizeAndStaple(ctx, bundle.bundle_root);
         }
+    }
+
+    if (try windowsSigningConfig(ctx, config)) |signing| {
+        try windows_signing.signBundle(windowsSigningRuntime(ctx), signing, bundle.build_root, bundle.bundle_root);
     }
 
     const tar_name = if (builtin.os.tag == .macos)
@@ -1851,6 +1862,17 @@ fn shouldCodesign(config: CommandContext) bool {
     return builtin.os.tag == .macos and
         config.build_env != .dev and
         platformConfigBool(config.root, "codesign", false);
+}
+
+fn windowsSigningRuntime(ctx: *const Context) windows_signing.Runtime {
+    return .{ .allocator = ctx.allocator, .io = ctx.io, .environ = ctx.environ_map, .project_root = ctx.project_root };
+}
+
+fn windowsSigningConfig(ctx: *const Context, config: CommandContext) !?windows_signing.Config {
+    return windows_signing.parse(config.root, builtin.os.tag == .windows and config.build_env != .dev) catch |err| {
+        ctx.writeStderr("hutch electrobun: build.win.codesign requires a valid build.win.signing provider (certificateStore with a 40-digit certificateThumbprint, or azure with endpoint/accountName/certificateProfileName).\n", .{});
+        return err;
+    };
 }
 
 fn shouldNotarize(ctx: *const Context, config: CommandContext) bool {
@@ -3403,7 +3425,12 @@ fn finishRelease(ctx: *const Context, config: CommandContext, state: ReleaseStat
                 }
             }
         },
-        .windows => installer_path = try createWindowsInstaller(ctx, config, state),
+        .windows => {
+            if (try windowsSigningConfig(ctx, config)) |signing| {
+                try windows_signing.signBundle(windowsSigningRuntime(ctx), signing, state.bundle.build_root, state.bundle.bundle_root);
+            }
+            installer_path = try createWindowsInstaller(ctx, config, state);
+        },
         .linux => installer_path = try createLinuxInstaller(ctx, config, state),
         else => {},
     }
@@ -3493,6 +3520,9 @@ fn createWindowsInstaller(ctx: *const Context, config: CommandContext, state: Re
     try writeExtractorMetadata(ctx, config, state.hash, metadata_path);
     try copyPath(ctx, state.compressed_tar_path, archive_path);
     try embedWindowsInstallerIcon(ctx, config, setup_path);
+    if (try windowsSigningConfig(ctx, config)) |signing| {
+        try windows_signing.signFile(windowsSigningRuntime(ctx), signing, state.bundle.build_root, setup_path);
+    }
 
     const staging = try std.fs.path.join(ctx.allocator, &.{ state.bundle.build_root, ".installer-zip" });
     try recreateDirWithin(ctx, state.bundle.build_root, staging);
@@ -3590,7 +3620,7 @@ fn embedWindowsIcon(ctx: *const Context, executable_path: []const u8, icon_path:
         ctx.allocator,
         .limited(64 * 1024 * 1024),
     );
-    windows_icon.embed(ctx.allocator, executable_path, ico) catch |err| {
+    windows_icon.embed(ctx.io, ctx.allocator, executable_path, ico) catch |err| {
         ctx.writeStderr("hutch electrobun: failed to embed Windows icon in {s}: {t}\n", .{ executable_path, err });
         return err;
     };

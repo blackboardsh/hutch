@@ -86,6 +86,14 @@ pub fn build(b: *std.Build) void {
             .link_libc = windows_arm64,
         }),
     });
+    const windows_signing_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/windows_signing.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
     // `hutch status` reads the whole store layout, so it is rooted as its own
     // test binary: tests in a file that is only imported by the engine root
     // are not part of the engine test artifact.
@@ -226,6 +234,10 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     const electrobun_config_test_step = b.step("test:electrobun-config", "Test Electrobun build metadata and managed/static update compatibility");
     electrobun_config_test_step.dependOn(&run_electrobun_tests.step);
+    const run_windows_signing_tests = b.addRunArtifact(windows_signing_tests);
+    const windows_signing_test_step = b.step("test:windows-signing", "Test Windows release signing configuration and targets");
+    windows_signing_test_step.dependOn(&run_windows_signing_tests.step);
+    electrobun_config_test_step.dependOn(&run_windows_signing_tests.step);
     const managed_test_step = b.step("test:managed-deploys", "Test native release inventory and bounded upload requests");
     for ([_][]const u8{ "src/electrobun_managed_inventory.zig", "src/electrobun_managed_timeout.zig" }) |source| {
         const managed_tests = b.addTest(.{
@@ -245,6 +257,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_patch_tests.step);
     test_step.dependOn(&run_launcher_tests.step);
     test_step.dependOn(&run_windows_icon_tests.step);
+    test_step.dependOn(&run_windows_signing_tests.step);
     test_step.dependOn(&b.addRunArtifact(windows_architecture_tests).step);
     test_step.dependOn(&run_status_tests.step);
     test_step.dependOn(&run_electrobun_tests.step);
