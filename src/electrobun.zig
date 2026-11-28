@@ -1244,15 +1244,53 @@ fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
         return;
     }
 
+    // Expanded output is the payload itself. Let postWrap finish that tree
+    // before its hash, signature and update archive are finalized.
+    const expanded = try expandedMacosBundle(config.root);
+    if (expanded) try runPostWrapHook(ctx, config, try appBundlePaths(ctx, config));
     const release_state = try prepareRelease(ctx, config);
-    var wrapper_env = std.process.Environ.Map.init(ctx.allocator);
-    defer wrapper_env.deinit();
-    try wrapper_env.put("ELECTROBUN_WRAPPER_BUNDLE_PATH", release_state.bundle.bundle_root);
-    try runHook(ctx, config, "postWrap", &wrapper_env);
+    if (!expanded) try runPostWrapHook(ctx, config, release_state.bundle);
     try finishRelease(ctx, config, release_state);
     try runHook(ctx, config, "postPackage", null);
 
     ctx.writeStdout("electrobun build complete: {s}\n", .{build_root});
+}
+
+fn runPostWrapHook(ctx: *const Context, config: CommandContext, bundle: AppBundlePaths) !void {
+    var wrapper_env = std.process.Environ.Map.init(ctx.allocator);
+    defer wrapper_env.deinit();
+    try wrapper_env.put("ELECTROBUN_WRAPPER_BUNDLE_PATH", bundle.bundle_root);
+    try runHook(ctx, config, "postWrap", &wrapper_env);
+}
+
+fn expandedMacosBundle(root: std.json.Value) !bool {
+    const build = getObjectField(root, "build") orelse return false;
+    const mac = build.get("mac") orelse return false;
+    if (mac != .object) return error.InvalidMacosBundleMode;
+    const mode = mac.object.get("bundleMode") orelse return false;
+    if (mode != .string) return error.InvalidMacosBundleMode;
+    if (std.mem.eql(u8, mode.string, "self-extracting")) return false;
+    if (std.mem.eql(u8, mode.string, "expanded")) return builtin.os.tag == .macos;
+    return error.InvalidMacosBundleMode;
+}
+
+test "macOS release bundle mode preserves the default and rejects invalid layouts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_][]const u8{ "{}", "{\"build\":{\"mac\":{}}}", "{\"build\":{\"mac\":{\"bundleMode\":\"self-extracting\"}}}" }) |json| {
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        try std.testing.expect(!try expandedMacosBundle(root));
+    }
+    const expanded = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"mac":{"bundleMode":"expanded"}}}
+    , .{});
+    try std.testing.expectEqual(builtin.os.tag == .macos, try expandedMacosBundle(expanded));
+    for ([_][]const u8{ "false", "null", "\"zip\"" }) |value| {
+        const json = try std.fmt.allocPrint(allocator, "{{\"build\":{{\"mac\":{{\"bundleMode\":{s}}}}}}}", .{value});
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        try std.testing.expectError(error.InvalidMacosBundleMode, expandedMacosBundle(root));
+    }
 }
 
 const max_release_download_bytes = 2 * 1024 * 1024 * 1024;
@@ -1270,6 +1308,7 @@ fn prepareRelease(ctx: *const Context, config: CommandContext) !ReleaseState {
     // Fail before packaging a payload if an opted-in installer has no valid
     // public download endpoint or has non-object application settings.
     if (try headlessInstallerConfig(config.root) != null) _ = try headlessInstallerMetadataJson(ctx, config);
+    _ = try installerShowsProgress(config.root);
     const platform_paths = try getPlatformPaths(ctx, config.root);
     const bundle = try appBundlePaths(ctx, config);
     const app_file_name = try artifactAppFileName(ctx, config);
@@ -1484,6 +1523,32 @@ fn releaseGeneratesPatch(root: std.json.Value) bool {
     const release = getObjectField(root, "release") orelse return true;
     const value = release.get("generatePatch") orelse return true;
     return value != .bool or value.bool;
+}
+
+fn installerShowsProgress(root: std.json.Value) !bool {
+    const release = getObjectField(root, "release") orelse return true;
+    const installer = release.get("installer") orelse return true;
+    if (installer != .object) return error.InvalidInstallerConfig;
+    const progress = installer.object.get("showProgress") orelse return true;
+    if (progress != .bool) return error.InvalidInstallerConfig;
+    return progress.bool;
+}
+
+test "installer progress defaults on and rejects ambiguous opt-outs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_][]const u8{ "{}", "{\"release\":{}}", "{\"release\":{\"installer\":{}}}", "{\"release\":{\"installer\":{\"showProgress\":true}}}" }) |json| {
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        try std.testing.expect(try installerShowsProgress(root));
+    }
+    const hidden = try std.json.parseFromSliceLeaky(std.json.Value, allocator, "{\"release\":{\"installer\":{\"showProgress\":false}}}", .{});
+    try std.testing.expect(!try installerShowsProgress(hidden));
+    for ([_][]const u8{ "false", "null", "\"false\"", "{\"showProgress\":\"false\"}", "{\"showProgress\":0}" }) |value| {
+        const json = try std.fmt.allocPrint(allocator, "{{\"release\":{{\"installer\":{s}}}}}", .{value});
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        try std.testing.expectError(error.InvalidInstallerConfig, installerShowsProgress(root));
+    }
 }
 
 fn headlessInstallerConfig(root: std.json.Value) !?std.json.ObjectMap {
@@ -1951,16 +2016,9 @@ fn writeExtractorMetadata(
     hash: []const u8,
     output_path: []const u8,
 ) !void {
-    var object: std.json.ObjectMap = .empty;
-    try object.put(ctx.allocator, "identifier", .{ .string = try getAppIdentifier(ctx, config) });
-    try object.put(ctx.allocator, "name", .{ .string = try getAppName(ctx, config.root) });
-    try object.put(ctx.allocator, "channel", .{ .string = buildEnvironmentName(config.build_env) });
-    try object.put(ctx.allocator, "hash", .{ .string = hash });
-    const json = try std.json.Stringify.valueAlloc(
-        ctx.allocator,
-        std.json.Value{ .object = object },
-        .{ .whitespace = .indent_2 },
-    );
+    // Keep adjacent macOS/Windows metadata and embedded Linux metadata on
+    // the same serializer, including optional presentation settings.
+    const json = try extractorMetadataJson(ctx, config, hash);
     try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = output_path, .data = json });
 }
 
@@ -2453,6 +2511,7 @@ fn createOuterWrapper(
     hash: []const u8,
     compressed_tar_path: []const u8,
 ) !void {
+    if (try expandedMacosBundle(config.root)) return;
     try recreateDirWithin(ctx, bundle.build_root, bundle.bundle_root);
     try createOutputDirWithin(ctx, bundle.bundle_root, bundle.exec_dir);
     try createOutputDirWithin(ctx, bundle.bundle_root, bundle.resources_dir);
@@ -2477,6 +2536,76 @@ fn createOuterWrapper(
         try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "metadata.json" }),
     );
     try installBundleAssets(ctx, config, bundle, false);
+}
+
+test "expanded macOS packaging preserves the runnable payload while default packaging wraps it" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .cottontail_home = "", .cottontail_binary = "", .project_root = root_path };
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"app":{"name":"Expanded App","identifier":"dev.example.expanded","version":"1.2.3"},"build":{"mac":{"bundleMode":"expanded"}},"release":{"installer":{"showProgress":false}}}
+    , .{});
+    const config = CommandContext{ .raw_json = "", .root = root, .build_env = .canary };
+    const bundle = try appBundlePaths(&ctx, config);
+    try std.Io.Dir.cwd().createDirPath(io, bundle.exec_dir);
+    try std.Io.Dir.cwd().createDirPath(io, bundle.resources_dir);
+    const launcher_path = try std.fs.path.join(allocator, &.{ bundle.exec_dir, launcherFileName() });
+    const manager_path = try std.fs.path.join(allocator, &.{ bundle.resources_dir, "uninstall" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = launcher_path, .data = "REAL LAUNCHER" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manager_path, .data = "BUNDLED MANAGER" });
+    const source_extractor = try std.fs.path.join(allocator, &.{ root_path, "extractor" });
+    const source_archive = try std.fs.path.join(allocator, &.{ root_path, "payload.tar.zst" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source_extractor, .data = "EXTRACTOR" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source_archive, .data = "SIGNED PAYLOAD ARCHIVE" });
+    const paths = PlatformPaths{
+        .shared_dist_dir = "",
+        .electrobun_version = "",
+        .devkit = null,
+        .projection = null,
+        .launcher = "",
+        .main_js = "",
+        .preload_full_js = "",
+        .preload_sandboxed_js = "",
+        .core_lib = "",
+        .native_wrapper = "",
+        .native_wrapper_cef = "",
+        .libasar = "",
+        .process_helper = "",
+        .cef_dir = "",
+        .wgpu_lib = "",
+        .wgpu_auxiliary_libraries = &.{},
+        .extractor = source_extractor,
+        .bsdiff = "",
+        .bspatch = "",
+        .zig_zstd = "",
+    };
+    const before = try hashBundle(&ctx, bundle.bundle_root, &.{});
+    try createOuterWrapper(&ctx, config, bundle, paths, "payload-hash", source_archive);
+    try std.testing.expectEqualStrings(before, try hashBundle(&ctx, bundle.bundle_root, &.{}));
+    try std.testing.expect(pathExists(io, manager_path));
+    try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ bundle.resources_dir, "metadata.json" })));
+    try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ bundle.resources_dir, "payload-hash.tar.zst" })));
+    // The default still replaces the payload with the extractor and embeds
+    // the archive. Expanded mode never changes the standalone update archive.
+    root.object.getPtr("build").?.object.getPtr("mac").?.object.getPtr("bundleMode").?.* = .{ .string = "self-extracting" };
+    try createOuterWrapper(&ctx, config, bundle, paths, "payload-hash", source_archive);
+    const installed_launcher = try std.Io.Dir.cwd().readFileAlloc(io, launcher_path, allocator, .limited(1024));
+    try std.testing.expectEqualStrings("EXTRACTOR", installed_launcher);
+    try std.testing.expect(!pathExists(io, manager_path));
+    const adjacent_metadata = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(allocator, &.{ bundle.resources_dir, "metadata.json" }), allocator, .limited(4096));
+    const parsed_metadata = try std.json.parseFromSliceLeaky(std.json.Value, allocator, adjacent_metadata, .{});
+    try std.testing.expect(!parsed_metadata.object.get("showProgress").?.bool);
+    try std.testing.expect(pathExists(io, try std.fs.path.join(allocator, &.{ bundle.resources_dir, "payload-hash.tar.zst" })));
+    const archive = try std.Io.Dir.cwd().readFileAlloc(io, source_archive, allocator, .limited(1024));
+    try std.testing.expectEqualStrings("SIGNED PAYLOAD ARCHIVE", archive);
 }
 
 fn installBundleAssets(
@@ -3233,7 +3362,9 @@ fn finishRelease(ctx: *const Context, config: CommandContext, state: ReleaseStat
     var installer_path: ?[]const u8 = null;
     switch (builtin.os.tag) {
         .macos => {
-            if (shouldCodesign(config)) {
+            // Expanded bundles were already signed/notarized before their
+            // update archive was captured. Do not mutate that finalized app.
+            if (shouldCodesign(config) and !try expandedMacosBundle(config.root)) {
                 const entitlements_path = try writeEntitlementsFile(ctx, config);
                 try codesignBundle(ctx, config, state.bundle.bundle_root, entitlements_path);
                 if (shouldNotarize(ctx, config)) {
@@ -3750,7 +3881,38 @@ fn extractorMetadataJson(ctx: *const Context, config: CommandContext, hash: []co
     try object.put(ctx.allocator, "name", .{ .string = try getAppName(ctx, config.root) });
     try object.put(ctx.allocator, "channel", .{ .string = buildEnvironmentName(config.build_env) });
     try object.put(ctx.allocator, "hash", .{ .string = hash });
+    // Omit the default for compatibility with older strict embedded-metadata
+    // parsers. Only apps opting into the new behavior require a new extractor.
+    if (!try installerShowsProgress(config.root)) try object.put(ctx.allocator, "showProgress", .{ .bool = false });
     return std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = object }, .{});
+}
+
+test "installer presentation metadata preserves install identity and archive selection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = std.testing.io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .cottontail_home = "", .cottontail_binary = "", .project_root = "" };
+    for ([_]bool{ true, false }) |show_progress| {
+        const json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"app\":{{\"name\":\"Example App\",\"identifier\":\"dev.example.app\"}},\"release\":{{\"installer\":{{\"showProgress\":{s}}}}}}}",
+            .{if (show_progress) "true" else "false"},
+        );
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        const config = CommandContext{ .raw_json = json, .root = root, .build_env = .canary };
+        const metadata = try std.json.parseFromSliceLeaky(std.json.Value, allocator, try extractorMetadataJson(&ctx, config, "same-archive"), .{});
+        if (show_progress) {
+            try std.testing.expect(metadata.object.get("showProgress") == null);
+        } else {
+            try std.testing.expect(!metadata.object.get("showProgress").?.bool);
+        }
+        try std.testing.expectEqualStrings("dev.example.app", getStringField(metadata, "identifier").?);
+        try std.testing.expectEqualStrings("Example App", getStringField(metadata, "name").?);
+        try std.testing.expectEqualStrings("canary", getStringField(metadata, "channel").?);
+        try std.testing.expectEqualStrings("same-archive", getStringField(metadata, "hash").?);
+    }
 }
 
 const headless_installer_slot_start = "ELECTROBUN_HEADLESS_CONFIG_V1_START";
