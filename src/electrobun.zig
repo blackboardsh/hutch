@@ -2901,7 +2901,7 @@ fn codesignBundle(
         switch (entry.kind) {
             .file => {
                 const is_macho = try isMachOFile(ctx, absolute_path);
-                if (!is_macho and !isJscBytecodePath(entry.path)) continue;
+                if (!is_macho) continue;
                 try binaries.append(ctx.allocator, .{
                     .path = absolute_path,
                     .relative_path = try ctx.allocator.dupe(u8, entry.path),
@@ -3007,18 +3007,7 @@ fn isNestedCodeBundle(path: []const u8) bool {
         std.mem.endsWith(u8, path, ".appex");
 }
 
-fn isJscBytecodePath(path: []const u8) bool {
-    return std.mem.endsWith(u8, path, ".jsc");
-}
-
-test "macOS signing treats Cottontail bytecode as generic nested code" {
-    try std.testing.expect(isJscBytecodePath("Contents/MacOS/cottontail-core/host-bootstrap.jsc"));
-    try std.testing.expect(isJscBytecodePath("Contents/MacOS/cottontail-stdlib/sqlite/main.jsc"));
-    try std.testing.expect(!isJscBytecodePath("Contents/MacOS/cottontail"));
-    try std.testing.expect(!isJscBytecodePath("Contents/MacOS/cottontail-stdlib/sqlite/sqlite.dylib"));
-}
-
-test "macOS signing seals unsigned nested code before bundle principals" {
+test "macOS signing seals nested code and Cottontail resources through update archives" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3147,16 +3136,49 @@ test "macOS signing seals unsigned nested code before bundle principals" {
     try tmp.dir.symLink(io, "Versions/Current/Fixture", framework ++ "/Fixture", .{});
     try tmp.dir.symLink(io, "Versions/Current/Resources", framework ++ "/Resources", .{ .is_directory = true });
     try fixture.write(resource_bundle ++ "/Contents/Resources/data.txt", "sealed fixture resource\n");
-    const bytecode = app ++ "/Contents/MacOS/cottontail-core/host-bootstrap.jsc";
-    try fixture.write(bytecode, "opaque bytecode fixture\n");
+    try fixture.write("runtime/cottontail-core/host-bootstrap.jsc", "opaque bytecode fixture\n");
+    try fixture.write("runtime/cottontail-stdlib/sqlite/main.jsc", "capability bytecode fixture\n");
+    try fixture.copy("unsigned-library", "runtime/cottontail-stdlib/sqlite/sqlite.dylib");
+    const fixture_bundle = AppBundlePaths{
+        .build_root = root,
+        .bundle_root = try fixture.path(app),
+        .exec_dir = try fixture.path(app ++ "/Contents/MacOS"),
+        .resources_dir = try fixture.path(app ++ "/Contents/Resources"),
+        .frameworks_dir = null,
+        .app_code_dir = try fixture.path(app ++ "/Contents/Resources/app"),
+    };
+    try installCottontailRuntimeAssets(&ctx, fixture_bundle, try fixture.path("runtime"), &.{"sqlite"});
+    const bytecode = app ++ "/Contents/Resources/cottontail-core/host-bootstrap.jsc";
+    const capability_library = app ++ "/Contents/Resources/cottontail-stdlib/sqlite/sqlite.dylib";
     try fixture.write("entitlements.plist", "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>" ++
         "<key>com.apple.security.cs.allow-jit</key><true/></dict></plist>");
 
     try codesignBundle(&ctx, undefined, try fixture.path(app), try fixture.path("entitlements.plist"));
     _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", try fixture.path(app) });
-    for ([_][]const u8{ helper, service, framework, resource_bundle, bytecode }) |relative| {
+    for ([_][]const u8{ helper, service, framework, resource_bundle, capability_library }) |relative| {
         _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--strict", try fixture.path(relative) });
     }
+    // Generic-file signatures live in xattrs, which release tar deliberately
+    // excludes. Bytecode must be sealed as a resource, never signed separately.
+    try fixture.expectUnsigned(bytecode);
+    try createBundleTar(&ctx, fixture_bundle.bundle_root, try fixture.path("signed.tar"));
+    try tmp.dir.createDirPath(io, "restored");
+    _ = try fixture.command(&.{ "/usr/bin/tar", "-xf", "signed.tar", "-C", "restored" });
+    const restored_app = "restored/" ++ app;
+    _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", try fixture.path(restored_app) });
+    for ([_][]const u8{ "cottontail-core", "cottontail-stdlib" }) |name| {
+        var link_buffer: [128]u8 = undefined;
+        const link = try std.fs.path.join(allocator, &.{ restored_app, "Contents/MacOS", name });
+        const target_len = try tmp.dir.readLink(io, link, &link_buffer);
+        try std.testing.expectEqualStrings(try std.mem.concat(allocator, u8, &.{ "../Resources/", name }), link_buffer[0..target_len]);
+    }
+    _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--strict", try fixture.path("restored/" ++ capability_library) });
+    try fixture.write("restored/" ++ bytecode, "tampered bytecode resource\n");
+    const tampered_bytecode = try std.process.run(allocator, io, .{
+        .argv = &.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", try fixture.path(restored_app) },
+        .environ_map = &environment,
+    });
+    try std.testing.expect(termExitCode(tampered_bytecode.term) != 0);
     for ([_][]const u8{ app, helper, app ++ "/Contents/MacOS/bun", app ++ "/Contents/MacOS/launcher" }) |relative| {
         const entitlements = try fixture.command(&.{
             "/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", try fixture.path(relative),
@@ -6686,18 +6708,43 @@ fn installCottontailRuntimeCapabilities(
         try cottontailCapabilityRootIds(ctx.allocator, roots.items);
     defer selected.deinit(ctx.allocator);
 
+    try installCottontailRuntimeAssets(ctx, bundle, runtime_dir, selected.items);
+}
+
+fn installCottontailRuntimeAssets(
+    ctx: *const Context,
+    bundle: AppBundlePaths,
+    runtime_dir: []const u8,
+    selected: []const []const u8,
+) !void {
+    // Bytecode is a resource. Signing it as generic code inside MacOS stores
+    // its signature in xattrs, which cannot survive our portable update tar.
+    // Preserve Cottontail's executable-relative lookup through directory links;
+    // the signer still finds and signs native capability libraries in Resources.
+    const asset_root = if (builtin.os.tag == .macos) bundle.resources_dir else bundle.exec_dir;
     try copyPath(
         ctx,
         try std.fs.path.join(ctx.allocator, &.{ runtime_dir, "cottontail-core" }),
-        try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, "cottontail-core" }),
+        try std.fs.path.join(ctx.allocator, &.{ asset_root, "cottontail-core" }),
     );
 
-    for (selected.items) |capability| {
+    for (selected) |capability| {
         try copyPath(
             ctx,
             try std.fs.path.join(ctx.allocator, &.{ runtime_dir, "cottontail-stdlib", capability }),
-            try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, "cottontail-stdlib", capability }),
+            try std.fs.path.join(ctx.allocator, &.{ asset_root, "cottontail-stdlib", capability }),
         );
+    }
+    if (builtin.os.tag == .macos) {
+        for ([_][]const u8{ "cottontail-core", "cottontail-stdlib" }) |name| {
+            if (!pathExists(ctx.io, try std.fs.path.join(ctx.allocator, &.{ asset_root, name }))) continue;
+            try std.Io.Dir.cwd().symLink(
+                ctx.io,
+                try std.mem.concat(ctx.allocator, u8, &.{ "../Resources/", name }),
+                try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, name }),
+                .{ .is_directory = true },
+            );
+        }
     }
 }
 
