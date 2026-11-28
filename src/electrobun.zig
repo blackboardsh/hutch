@@ -11397,8 +11397,15 @@ test "release metadata and macOS plist preserve public app configuration" {
 }
 
 fn fileAssociationTestPlist(allocator: std.mem.Allocator, associations: []const u8) ![]const u8 {
+    return fileAssociationTestPlistForIdentifier(allocator, associations, "com.example.uti-fixture");
+}
+
+fn fileAssociationTestPlistForIdentifier(allocator: std.mem.Allocator, associations: []const u8, identifier: []const u8) ![]const u8 {
+    const quoted_identifier = try std.json.Stringify.valueAlloc(allocator, identifier, .{});
     const json = try std.mem.concat(allocator, u8, &.{
-        "{\"app\":{\"name\":\"UTI Fixture\",\"identifier\":\"com.example.uti-fixture\",\"version\":\"1.0.0\",\"fileAssociations\":",
+        "{\"app\":{\"name\":\"UTI Fixture\",\"identifier\":",
+        quoted_identifier,
+        ",\"version\":\"1.0.0\",\"fileAssociations\":",
         associations,
         "}}",
     });
@@ -11487,6 +11494,47 @@ test "Electrobun issue 551 macOS parses separate imported and exported UTI metad
     try std.testing.expectEqualStrings("text/markdown", tags.get("public.mime-type").?.array.items[0].string);
     try std.testing.expectEqualStrings("public.plain-text", imported[0].object.get("UTTypeConformsTo").?.array.items[0].string);
     try std.testing.expectEqualStrings("public.text", documents[2].object.get("LSItemContentTypes").?.array.items[0].string);
+}
+
+test "Electrobun issue 551 macOS registers an existing UTI editor with LaunchServices" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Keep the application fixture outside the hidden compiler cache.
+    const temporary = try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/mktemp", "-d", "/tmp/hutch-file-associations.XXXXXXXX" } });
+    try std.testing.expectEqual(@as(u8, 0), termExitCode(temporary.term));
+    const root = std.mem.trim(u8, temporary.stdout, "\r\n");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const bundle = try std.fs.path.join(allocator, &.{ root, "UTI Editor.app" });
+    const executable_dir = try std.fs.path.join(allocator, &.{ bundle, "Contents", "MacOS" });
+    try std.Io.Dir.cwd().createDirPath(io, executable_dir);
+    const identifier = try std.fmt.allocPrint(allocator, "sh.blackboard.hutch-uti-test-{x}", .{std.hash.Wyhash.hash(0, &tmp.sub_path)});
+    const plist = try fileAssociationTestPlistForIdentifier(allocator,
+        \\[{"name":"Existing Plain Text","uti":"public.plain-text","role":"Editor","rank":"Alternate"}]
+    , identifier);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(allocator, &.{ bundle, "Contents", "Info.plist" }),
+        .data = plist,
+    });
+    const probe = try std.fs.path.join(allocator, &.{ root, "association-probe" });
+    const compiled = try std.process.run(allocator, io, .{ .argv = &.{
+        "/usr/bin/xcrun",                                         "clang", "-fobjc-arc", "-framework", "Foundation", "-framework", "CoreServices",
+        "tests/electrobun/macos-file-association-registration.m", "-o",    probe,
+    } });
+    if (termExitCode(compiled.term) != 0) std.debug.print("{s}\n", .{compiled.stderr});
+    try std.testing.expectEqual(@as(u8, 0), termExitCode(compiled.term));
+    const executable = try std.fs.path.join(allocator, &.{ executable_dir, "launcher" });
+    const copied = try std.process.run(allocator, io, .{ .argv = &.{ "/bin/cp", probe, executable } });
+    try std.testing.expectEqual(@as(u8, 0), termExitCode(copied.term));
+    const signed = try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/codesign", "--force", "--sign", "-", bundle } });
+    try std.testing.expectEqual(@as(u8, 0), termExitCode(signed.term));
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ probe, bundle } });
+    if (termExitCode(result.term) != 0) std.debug.print("{s}\n{s}\n", .{ result.stdout, result.stderr });
+    try std.testing.expectEqual(@as(u8, 0), termExitCode(result.term));
 }
 
 test "PowerShell installer paths escape single quotes" {
