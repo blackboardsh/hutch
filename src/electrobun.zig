@@ -3145,61 +3145,27 @@ fn notarizeReleasePath(ctx: *const Context, app_or_dmg_path: []const u8, staple:
         std.Io.Dir.cwd().deleteFile(ctx.io, path) catch {};
     };
 
-    const api_issuer = ctx.environ_map.get("ELECTROBUN_APPLEAPIISSUER");
-    const api_key_id = ctx.environ_map.get("ELECTROBUN_APPLEAPIKEY");
-    const api_key_path = ctx.environ_map.get("ELECTROBUN_APPLEAPIKEYPATH");
-    const apple_id = ctx.environ_map.get("ELECTROBUN_APPLEID");
-    const apple_id_password = ctx.environ_map.get("ELECTROBUN_APPLEIDPASS");
-    const team_id = ctx.environ_map.get("ELECTROBUN_TEAMID");
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(ctx.allocator);
-    try argv.appendSlice(ctx.allocator, &.{ "xcrun", "notarytool", "submit" });
-    if (api_issuer != null and api_key_id != null and api_key_path != null) {
-        if (!pathExists(ctx.io, api_key_path.?)) {
+    const argv = notarizationCommand(ctx.io, ctx.environ_map, submission_path) catch |err| {
+        if (err == error.AppleApiKeyNotFound) {
             ctx.writeStderr(
                 "hutch electrobun: ELECTROBUN_APPLEAPIKEYPATH does not exist: {s}\n",
-                .{api_key_path.?},
+                .{ctx.environ_map.get("ELECTROBUN_APPLEAPIKEYPATH").?},
             );
-            return error.AppleApiKeyNotFound;
+        } else {
+            ctx.writeStderr(
+                "hutch electrobun: notarization requires App Store Connect API key credentials " ++
+                    "(ELECTROBUN_APPLEAPIISSUER, ELECTROBUN_APPLEAPIKEY, " ++
+                    "ELECTROBUN_APPLEAPIKEYPATH) or Apple ID credentials " ++
+                    "(ELECTROBUN_APPLEID, ELECTROBUN_APPLEIDPASS, ELECTROBUN_TEAMID)\n",
+                .{},
+            );
         }
-        try argv.appendSlice(ctx.allocator, &.{
-            "--key",
-            api_key_path.?,
-            "--key-id",
-            api_key_id.?,
-            "--issuer",
-            api_issuer.?,
-        });
-    } else if (apple_id != null and apple_id_password != null and team_id != null) {
-        try argv.appendSlice(ctx.allocator, &.{
-            "--apple-id",
-            apple_id.?,
-            "--password",
-            apple_id_password.?,
-            "--team-id",
-            team_id.?,
-        });
-    } else {
-        ctx.writeStderr(
-            "hutch electrobun: notarization requires App Store Connect API key credentials " ++
-                "(ELECTROBUN_APPLEAPIISSUER, ELECTROBUN_APPLEAPIKEY, " ++
-                "ELECTROBUN_APPLEAPIKEYPATH) or Apple ID credentials " ++
-                "(ELECTROBUN_APPLEID, ELECTROBUN_APPLEIDPASS, ELECTROBUN_TEAMID)\n",
-            .{},
-        );
-        return error.MissingNotarizationCredentials;
-    }
-    try argv.appendSlice(ctx.allocator, &.{
-        "--wait",
-        "--output-format",
-        "json",
-        submission_path,
-    });
+        return err;
+    };
 
     ctx.writeStdout("submitting {s} for notarization...\n", .{std.fs.path.basename(app_or_dmg_path)});
     const result = try std.process.run(ctx.allocator, ctx.io, .{
-        .argv = argv.items,
+        .argv = &argv,
         .cwd = .{ .path = ctx.project_root },
         .environ_map = ctx.environ_map,
         .create_no_window = true,
@@ -3229,6 +3195,32 @@ fn notarizeReleasePath(ctx: *const Context, app_or_dmg_path: []const u8, staple:
         ctx.project_root,
         null,
     );
+}
+
+// Keep credentials as individual argv elements, including key paths containing
+// spaces. This builds a command without submitting anything to Apple.
+fn notarizationCommand(
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    submission_path: []const u8,
+) ![13][]const u8 {
+    const api_issuer = environment.get("ELECTROBUN_APPLEAPIISSUER");
+    const api_key_id = environment.get("ELECTROBUN_APPLEAPIKEY");
+    const api_key_path = environment.get("ELECTROBUN_APPLEAPIKEYPATH");
+    const apple_id = environment.get("ELECTROBUN_APPLEID");
+    const apple_id_password = environment.get("ELECTROBUN_APPLEIDPASS");
+    const team_id = environment.get("ELECTROBUN_TEAMID");
+
+    const credentials: [6][]const u8 = if (api_issuer != null and api_key_id != null and api_key_path != null) blk: {
+        if (!pathExists(io, api_key_path.?)) return error.AppleApiKeyNotFound;
+        break :blk .{ "--key", api_key_path.?, "--key-id", api_key_id.?, "--issuer", api_issuer.? };
+    } else if (apple_id != null and apple_id_password != null and team_id != null)
+        .{ "--apple-id", apple_id.?, "--password", apple_id_password.?, "--team-id", team_id.? }
+    else
+        return error.MissingNotarizationCredentials;
+
+    return .{ "xcrun", "notarytool", "submit" } ++ credentials ++
+        .{ "--wait", "--output-format", "json", submission_path };
 }
 
 fn notarizationAccepted(allocator: std.mem.Allocator, response: []const u8) !bool {
@@ -8962,7 +8954,7 @@ fn appendDocumentTypes(
     for (value.array.items) |association| {
         if (!validFileAssociation(association)) continue;
         const object = association.object;
-        const extensions = object.get("ext").?.array;
+        const extensions = fileAssociationExtensions(object);
         const name = getStringFieldFromObject(object, "name").?;
         const role = getStringFieldFromObject(object, "role") orelse "Viewer";
         const icon_stem = try documentIconStem(ctx, object);
@@ -8970,19 +8962,26 @@ fn appendDocumentTypes(
         try output.appendSlice(ctx.allocator, "        <dict>\n");
         try appendPlistStringEntry(output, ctx.allocator, 12, "CFBundleTypeName", name);
         try appendPlistStringEntry(output, ctx.allocator, 12, "CFBundleTypeRole", role);
+        if (getStringFieldFromObject(object, "rank")) |rank| {
+            try appendPlistStringEntry(output, ctx.allocator, 12, "LSHandlerRank", rank);
+        }
         if (icon_stem) |icon| {
             try appendPlistStringEntry(output, ctx.allocator, 12, "CFBundleTypeIconFile", icon);
         }
         try appendPlistKey(output, ctx.allocator, 12, "LSItemContentTypes");
         try output.appendSlice(ctx.allocator, "            <array>\n");
-        for (extensions.items) |extension_value| {
-            const extension = cleanFileExtension(extension_value) orelse continue;
-            try appendUtiString(output, ctx.allocator, 16, identifier, extension);
+        if (fileAssociationUti(object)) |uti| {
+            try appendXmlString(output, ctx.allocator, 16, uti);
+        } else {
+            for (extensions) |extension_value| {
+                const extension = cleanFileExtension(extension_value) orelse continue;
+                try appendUtiString(output, ctx.allocator, 16, identifier, extension);
+            }
         }
         try output.appendSlice(ctx.allocator, "            </array>\n");
         try appendPlistKey(output, ctx.allocator, 12, "CFBundleTypeExtensions");
         try output.appendSlice(ctx.allocator, "            <array>\n");
-        for (extensions.items) |extension_value| {
+        for (extensions) |extension_value| {
             const extension = cleanFileExtension(extension_value) orelse continue;
             try appendXmlString(output, ctx.allocator, 16, extension);
         }
@@ -8990,56 +8989,120 @@ fn appendDocumentTypes(
     }
     try output.appendSlice(ctx.allocator, "    </array>\n");
 
-    try appendPlistKey(output, ctx.allocator, 4, "UTExportedTypeDeclarations");
-    try output.appendSlice(ctx.allocator, "    <array>\n");
-    for (value.array.items) |association| {
-        if (!validFileAssociation(association)) continue;
-        const object = association.object;
-        const extensions = object.get("ext").?.array;
-        const name = getStringFieldFromObject(object, "name").?;
-        const icon_stem = try documentIconStem(ctx, object);
-        for (extensions.items) |extension_value| {
-            const extension = cleanFileExtension(extension_value) orelse continue;
-            try output.appendSlice(ctx.allocator, "        <dict>\n");
-            try appendPlistKey(output, ctx.allocator, 12, "UTTypeIdentifier");
-            try appendUtiString(output, ctx.allocator, 12, identifier, extension);
-            try appendPlistStringEntry(output, ctx.allocator, 12, "UTTypeDescription", name);
-            try appendPlistKey(output, ctx.allocator, 12, "UTTypeConformsTo");
-            try output.appendSlice(
-                ctx.allocator,
-                "            <array>\n" ++
-                    "                <string>public.data</string>\n" ++
-                    "            </array>\n",
-            );
-            if (icon_stem) |icon| {
-                try appendPlistKey(output, ctx.allocator, 12, "UTTypeIconFiles");
-                try output.appendSlice(ctx.allocator, "            <array>\n");
-                try appendXmlString(output, ctx.allocator, 16, icon);
-                try output.appendSlice(ctx.allocator, "            </array>\n");
+    for ([_][]const u8{ "imported", "exported" }) |declaration| {
+        var opened = false;
+        for (value.array.items) |association| {
+            if (!validFileAssociation(association)) continue;
+            const object = association.object;
+            const selected = try fileAssociationDeclaration(object);
+            if (!std.mem.eql(u8, selected, declaration)) continue;
+            if (!opened) {
+                try appendPlistKey(output, ctx.allocator, 4, if (std.mem.eql(u8, declaration, "imported"))
+                    "UTImportedTypeDeclarations"
+                else
+                    "UTExportedTypeDeclarations");
+                try output.appendSlice(ctx.allocator, "    <array>\n");
+                opened = true;
             }
-            try appendPlistKey(output, ctx.allocator, 12, "UTTypeTagSpecification");
-            try output.appendSlice(ctx.allocator, "            <dict>\n");
-            try appendPlistKey(output, ctx.allocator, 16, "public.filename-extension");
-            try output.appendSlice(ctx.allocator, "                <array>\n");
+            if (fileAssociationUti(object)) |uti| {
+                try appendDocumentTypeDeclaration(ctx, output, object, uti, null);
+            } else {
+                for (fileAssociationExtensions(object)) |extension_value| {
+                    const extension = cleanFileExtension(extension_value) orelse continue;
+                    const uti = try std.fmt.allocPrint(ctx.allocator, "{s}.{s}", .{ identifier, extension });
+                    defer ctx.allocator.free(uti);
+                    try appendDocumentTypeDeclaration(ctx, output, object, uti, extension);
+                }
+            }
+        }
+        if (opened) try output.appendSlice(ctx.allocator, "    </array>\n");
+    }
+}
+
+fn fileAssociationUti(object: std.json.ObjectMap) ?[]const u8 {
+    const uti = getStringFieldFromObject(object, "uti") orelse return null;
+    return if (uti.len > 0) uti else null;
+}
+
+fn fileAssociationExtensions(object: std.json.ObjectMap) []const std.json.Value {
+    const extensions = object.get("ext") orelse return &.{};
+    return if (extensions == .array) extensions.array.items else &.{};
+}
+
+fn fileAssociationDeclaration(object: std.json.ObjectMap) ![]const u8 {
+    if (object.get("declaration")) |value| {
+        if (value != .string or
+            (!std.mem.eql(u8, value.string, "imported") and !std.mem.eql(u8, value.string, "exported")))
+            return error.InvalidFileAssociationDeclaration;
+        if (std.mem.eql(u8, value.string, "imported") and fileAssociationUti(object) == null)
+            return error.ImportedFileAssociationRequiresUti;
+        return value.string;
+    }
+    // Referencing a known type must not claim ownership of it. Legacy extension-only
+    // associations retain their generated, app-owned declarations.
+    return if (fileAssociationUti(object) != null) "none" else "exported";
+}
+
+fn appendDocumentTypeDeclaration(
+    ctx: *const Context,
+    output: *std.ArrayList(u8),
+    object: std.json.ObjectMap,
+    uti: []const u8,
+    legacy_extension: ?[]const u8,
+) !void {
+    try output.appendSlice(ctx.allocator, "        <dict>\n");
+    try appendPlistStringEntry(output, ctx.allocator, 12, "UTTypeIdentifier", uti);
+    try appendPlistStringEntry(output, ctx.allocator, 12, "UTTypeDescription", getStringFieldFromObject(object, "name").?);
+    try appendPlistKey(output, ctx.allocator, 12, "UTTypeConformsTo");
+    try output.appendSlice(ctx.allocator, "            <array>\n");
+    if (object.get("conformsTo")) |parents| {
+        if (parents != .array) return error.InvalidFileAssociationConformance;
+        for (parents.array.items) |parent| {
+            if (parent != .string or parent.string.len == 0) return error.InvalidFileAssociationConformance;
+            try appendXmlString(output, ctx.allocator, 16, parent.string);
+        }
+    } else {
+        try appendXmlString(output, ctx.allocator, 16, "public.data");
+    }
+    try output.appendSlice(ctx.allocator, "            </array>\n");
+    if (try documentIconStem(ctx, object)) |icon| {
+        try appendPlistKey(output, ctx.allocator, 12, "UTTypeIconFiles");
+        try output.appendSlice(ctx.allocator, "            <array>\n");
+        try appendXmlString(output, ctx.allocator, 16, icon);
+        try output.appendSlice(ctx.allocator, "            </array>\n");
+    }
+    try appendPlistKey(output, ctx.allocator, 12, "UTTypeTagSpecification");
+    try output.appendSlice(ctx.allocator, "            <dict>\n");
+    try appendPlistKey(output, ctx.allocator, 16, "public.filename-extension");
+    try output.appendSlice(ctx.allocator, "                <array>\n");
+    if (legacy_extension) |extension| {
+        try appendXmlString(output, ctx.allocator, 20, extension);
+    } else {
+        for (fileAssociationExtensions(object)) |extension_value| {
+            const extension = cleanFileExtension(extension_value) orelse continue;
             try appendXmlString(output, ctx.allocator, 20, extension);
-            try output.appendSlice(
-                ctx.allocator,
-                "                </array>\n" ++
-                    "            </dict>\n" ++
-                    "        </dict>\n",
-            );
         }
     }
-    try output.appendSlice(ctx.allocator, "    </array>\n");
+    try output.appendSlice(ctx.allocator, "                </array>\n");
+    if (object.get("mimeTypes")) |mime_types| {
+        if (mime_types != .array) return error.InvalidFileAssociationMimeTypes;
+        try appendPlistKey(output, ctx.allocator, 16, "public.mime-type");
+        try output.appendSlice(ctx.allocator, "                <array>\n");
+        for (mime_types.array.items) |mime| {
+            if (mime != .string or mime.string.len == 0) return error.InvalidFileAssociationMimeTypes;
+            try appendXmlString(output, ctx.allocator, 20, mime.string);
+        }
+        try output.appendSlice(ctx.allocator, "                </array>\n");
+    }
+    try output.appendSlice(ctx.allocator, "            </dict>\n        </dict>\n");
 }
 
 fn validFileAssociation(value: std.json.Value) bool {
     if (value != .object) return false;
     const name = getStringFieldFromObject(value.object, "name") orelse return false;
     if (name.len == 0) return false;
-    const extensions = value.object.get("ext") orelse return false;
-    if (extensions != .array) return false;
-    for (extensions.array.items) |extension| {
+    if (fileAssociationUti(value.object) != null) return true;
+    for (fileAssociationExtensions(value.object)) |extension| {
         if (cleanFileExtension(extension) != null) return true;
     }
     return false;
@@ -11171,6 +11234,99 @@ test "release metadata and macOS plist preserve public app configuration" {
     }
 }
 
+fn fileAssociationTestPlist(allocator: std.mem.Allocator, associations: []const u8) ![]const u8 {
+    const json = try std.mem.concat(allocator, u8, &.{
+        "{\"app\":{\"name\":\"UTI Fixture\",\"identifier\":\"com.example.uti-fixture\",\"version\":\"1.0.0\",\"fileAssociations\":",
+        associations,
+        "}}",
+    });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{
+        .init = undefined,
+        .io = std.testing.io,
+        .allocator = allocator,
+        .environ_map = &environment,
+        .self_exe_path = "",
+        .cottontail_home = "",
+        .cottontail_binary = "",
+        .project_root = ".",
+    };
+    const config = CommandContext{
+        .raw_json = json,
+        .root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{}),
+        .build_env = .stable,
+    };
+    return infoPlistContents(&ctx, config);
+}
+
+test "Electrobun issue 551 references an existing UTI without exporting or renaming it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const plist = try fileAssociationTestPlist(arena.allocator(),
+        \\[{"name":"Markdown & Text","uti":"net.daringfireball.markdown","role":"Editor","rank":"Alternate"}]
+    );
+    try std.testing.expect(std.mem.indexOf(u8, plist, "<string>net.daringfireball.markdown</string>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plist, "<string>Markdown &amp; Text</string>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plist, "<key>LSHandlerRank</key>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plist, "UTExportedTypeDeclarations") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plist, "UTImportedTypeDeclarations") == null);
+}
+
+test "Electrobun issue 551 preserves legacy generated exports and rejects ambiguous imports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const plist = try fileAssociationTestPlist(allocator,
+        \\[{"name":"Legacy","ext":[".one","two"]}]
+    );
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, plist, "<key>UTTypeIdentifier</key>"));
+    try std.testing.expect(std.mem.indexOf(u8, plist, "<string>com.example.uti-fixture.one</string>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plist, "<string>com.example.uti-fixture.two</string>") != null);
+    try std.testing.expectError(error.ImportedFileAssociationRequiresUti, fileAssociationTestPlist(allocator,
+        \\[{"name":"External","ext":["md"],"declaration":"imported"}]
+    ));
+    try std.testing.expectError(error.InvalidFileAssociationDeclaration, fileAssociationTestPlist(allocator,
+        \\[{"name":"External","uti":"public.text","declaration":"import"}]
+    ));
+}
+
+test "Electrobun issue 551 macOS parses separate imported and exported UTI metadata" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const plist = try fileAssociationTestPlist(allocator,
+        \\[
+        \\ {"name":"Markdown","ext":[".md","markdown"],"uti":"net.daringfireball.markdown","declaration":"imported","conformsTo":["public.plain-text"],"mimeTypes":["text/markdown"]},
+        \\ {"name":"Our Document","ext":["ours"],"uti":"com.example.owned","declaration":"exported","conformsTo":["public.content","public.data"]},
+        \\ {"name":"Existing Text","uti":"public.text"}
+        \\]
+    );
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Info.plist", .data = plist });
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "Info.plist" });
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/plutil", "-convert", "json", "-o", "-", path } });
+    try std.testing.expectEqual(@as(u8, 0), termExitCode(result.term));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, allocator, result.stdout, .{});
+    const imported = parsed.object.get("UTImportedTypeDeclarations").?.array.items;
+    const exported = parsed.object.get("UTExportedTypeDeclarations").?.array.items;
+    const documents = parsed.object.get("CFBundleDocumentTypes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), imported.len);
+    try std.testing.expectEqual(@as(usize, 1), exported.len);
+    try std.testing.expectEqual(@as(usize, 3), documents.len);
+    try std.testing.expectEqualStrings("net.daringfireball.markdown", getStringField(imported[0], "UTTypeIdentifier").?);
+    try std.testing.expectEqualStrings("com.example.owned", getStringField(exported[0], "UTTypeIdentifier").?);
+    const tags = imported[0].object.get("UTTypeTagSpecification").?.object;
+    try std.testing.expectEqualStrings("md", tags.get("public.filename-extension").?.array.items[0].string);
+    try std.testing.expectEqualStrings("markdown", tags.get("public.filename-extension").?.array.items[1].string);
+    try std.testing.expectEqualStrings("text/markdown", tags.get("public.mime-type").?.array.items[0].string);
+    try std.testing.expectEqualStrings("public.plain-text", imported[0].object.get("UTTypeConformsTo").?.array.items[0].string);
+    try std.testing.expectEqualStrings("public.text", documents[2].object.get("LSItemContentTypes").?.array.items[0].string);
+}
+
 test "PowerShell installer paths escape single quotes" {
     const escaped = try powershellSingleQuote(std.testing.allocator, "O'Brien's App");
     defer std.testing.allocator.free(escaped);
@@ -11276,6 +11432,67 @@ test "Electrobun issue 397 rejects conflicting and unsupported inspector launche
         null,
     );
     try std.testing.expectEqualStrings("/app/launcher", native_normal.argv[0]);
+}
+
+test "Electrobun issue 287 notarization API keys preserve argv and take precedence over Apple ID" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Auth Key 雪.p8", .data = "test-only key fixture" });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const key_path = try tmp.dir.realPathFileAlloc(io, "Auth Key 雪.p8", allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("ELECTROBUN_APPLEAPIKEYPATH", key_path);
+    try environment.put("ELECTROBUN_APPLEAPIKEY", "TESTKEY123");
+    try environment.put("ELECTROBUN_APPLEAPIISSUER", "test-issuer");
+    try environment.put("ELECTROBUN_APPLEID", "test@example.invalid");
+    try environment.put("ELECTROBUN_APPLEIDPASS", "unused-test-password");
+    try environment.put("ELECTROBUN_TEAMID", "TESTTEAM");
+
+    const command = try notarizationCommand(io, &environment, "/tmp/My App 雪.zip");
+    const expected = [_][]const u8{
+        "xcrun",    "notarytool",  "submit", "--key",           key_path, "--key-id", "TESTKEY123",
+        "--issuer", "test-issuer", "--wait", "--output-format", "json",
+        "/tmp/My App 雪.zip",
+    };
+    for (expected, command) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    // A configured but missing key is an error, even when Apple ID credentials
+    // are present; do not silently submit with a different account.
+    try tmp.dir.deleteFile(io, "Auth Key 雪.p8");
+    try std.testing.expectError(error.AppleApiKeyNotFound, notarizationCommand(io, &environment, "app.zip"));
+}
+
+test "Electrobun issue 287 notarization retains Apple ID fallback for incomplete API key configuration" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("ELECTROBUN_APPLEAPIKEY", "incomplete-api-key");
+    try environment.put("ELECTROBUN_APPLEID", "test@example.invalid");
+    try environment.put("ELECTROBUN_APPLEIDPASS", "test password with spaces");
+    try environment.put("ELECTROBUN_TEAMID", "TESTTEAM");
+
+    const command = try notarizationCommand(std.testing.io, &environment, "app.dmg");
+    const expected = [_][]const u8{
+        "xcrun",                     "notarytool", "submit",   "--apple-id", "test@example.invalid", "--password",
+        "test password with spaces", "--team-id",  "TESTTEAM", "--wait",     "--output-format",      "json",
+        "app.dmg",
+    };
+    for (expected, command) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "Electrobun issue 287 notarization rejects missing and incomplete credentials" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try std.testing.expectError(error.MissingNotarizationCredentials, notarizationCommand(std.testing.io, &environment, "app.zip"));
+    try environment.put("ELECTROBUN_APPLEAPIISSUER", "test-issuer");
+    try environment.put("ELECTROBUN_APPLEAPIKEY", "TESTKEY123");
+    try std.testing.expectError(error.MissingNotarizationCredentials, notarizationCommand(std.testing.io, &environment, "app.zip"));
+    try environment.put("ELECTROBUN_APPLEID", "test@example.invalid");
+    try environment.put("ELECTROBUN_APPLEIDPASS", "test-password");
+    try std.testing.expectError(error.MissingNotarizationCredentials, notarizationCommand(std.testing.io, &environment, "app.zip"));
 }
 
 test "notarization response must explicitly be accepted" {
