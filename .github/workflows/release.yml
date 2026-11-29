@@ -69,26 +69,38 @@ jobs:
             runner: macos-26
             os: macos
             target: aarch64-macos.14.0
+            arch: arm64
+            rust_target: aarch64-apple-darwin
           - platform: macos-x64
             runner: macos-26-intel
             os: macos
             target: x86_64-macos.14.0
+            arch: x64
+            rust_target: x86_64-apple-darwin
           - platform: linux-x64
             runner: ubuntu-24.04
             os: linux
             target: x86_64-linux-gnu.2.35
+            arch: x64
+            rust_target: x86_64-unknown-linux-gnu
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             os: linux
             target: aarch64-linux-gnu.2.35
+            arch: arm64
+            rust_target: aarch64-unknown-linux-gnu
           - platform: windows-x64
             runner: windows-2025
             os: windows
             target: x86_64-windows-msvc
+            arch: x64
+            rust_target: x86_64-pc-windows-msvc
           - platform: windows-arm64
             runner: windows-11-arm
             os: windows
             target: aarch64-windows-msvc
+            arch: arm64
+            rust_target: aarch64-pc-windows-msvc
 
     steps:
       - name: Check out Hutch
@@ -100,6 +112,7 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24.22.1'
+          architecture: ${{ matrix.arch }}
           package-manager-cache: false
 
       - name: Restore vendored Zig
@@ -152,6 +165,23 @@ jobs:
         timeout-minutes: 15
         env:
           HUTCH_MANAGED_TEST_TARGET: ${{ matrix.target }}
+
+      - name: Verify persistent Cargo cache with native Rust
+        shell: bash
+        timeout-minutes: 15
+        env:
+          RUSTUP_TOOLCHAIN: stable-${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          # Select the native compiler explicitly: Windows ARM64 runners can
+          # arrive with an x64 Rust default. The fixture pins the installed
+          # rustc version so Hutch reuses this exact compiler and Cargo.
+          rustup toolchain install "stable-${{ matrix.rust_target }}" --profile minimal --no-self-update
+          rustup default "stable-${{ matrix.rust_target }}"
+          node -e 'if (process.arch !== "${{ matrix.arch }}") throw new Error("Cargo cache fixture requires native Node architecture")'
+          rustc -vV
+          cargo --version
+          node --test tests/electrobun/native-rust-cache.test.js
 
       - name: Run Hutch tests
         if: matrix.os != 'windows'

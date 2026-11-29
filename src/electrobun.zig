@@ -5381,7 +5381,20 @@ test "Rust compiler wrappers cannot override the resolved rustc" {
     try std.testing.expectEqualStrings("", env_map.get("RUSTC_WORKSPACE_WRAPPER").?);
 }
 
-fn buildRustMainExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths) ![]const u8 {
+fn openProjectRustCache(ctx: *const Context) !struct { directory: std.Io.Dir, path: []const u8 } {
+    var state = try project_state.open(ctx.io, ctx.project_root, .create, .{});
+    defer state.close(ctx.io);
+    var caches = try project_state.openChild(ctx.io, state, "cache", .create, .{});
+    defer caches.close(ctx.io);
+    const directory = try project_state.openChild(ctx.io, caches, "rust", .create, .{});
+    errdefer directory.close(ctx.io);
+    return .{
+        .directory = directory,
+        .path = try std.fs.path.join(ctx.allocator, &.{ ctx.project_root, ".hutch", "cache", "rust" }),
+    };
+}
+
+fn buildRustMainExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, _: AppBundlePaths) ![]const u8 {
     const leased_rust_toolchain = try resolveBuildToolchain(ctx, config.root, platform_paths, .rust);
     defer leased_rust_toolchain.close(ctx.io);
     const rust_toolchain = leased_rust_toolchain.resolution;
@@ -5393,15 +5406,13 @@ fn buildRustMainExecutable(ctx: *const Context, config: CommandContext, platform
     const project = try rustProject(ctx, config.root);
     if (!pathExists(ctx.io, project.manifest)) return error.RustManifestNotFound;
 
-    // bundle.build_root already ends in `{env}-{os}-{arch}` (e.g.
-    // `dev-win-x64`), so nesting another `{os}-{arch}` under a `.rust-main`
-    // segment just deepens the cargo output tree; on Windows the resulting
-    // `target/debug/build/<crate>-<hash>/build_script_build-<hash>.exe`
-    // already runs into MSVC link.exe's MAX_PATH ceiling (link.exe's
-    // manifest doesn't opt into long paths). Anchor CARGO_TARGET_DIR
-    // directly under build_root instead.
-    const cargo_target_dir = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, "rust-target" });
-    try createOutputDirWithin(ctx, bundle.build_root, cargo_target_dir);
+    // Packaging recreates build_root on every build. Keep Cargo's dependency
+    // artifacts in project state, as we do for Zig's compiler cache. Cargo
+    // separates target triples/profiles and invalidates changed inputs itself.
+    // Avoid redundant path components: MSVC's linker still has MAX_PATH limits.
+    const cache = try openProjectRustCache(ctx);
+    defer cache.directory.close(ctx.io);
+    const cargo_target_dir = cache.path;
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(ctx.allocator);
