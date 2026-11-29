@@ -4022,6 +4022,10 @@ fn createHeadlessInstaller(ctx: *const Context, config: CommandContext, build_ro
         ctx.writeStderr("hutch electrobun: release.headlessInstaller requires a devkit containing headless-installer; update the selected Electrobun release\n", .{});
         return error.HeadlessInstallerEngineNotFound;
     };
+    return createHeadlessInstallerFromEngine(ctx, config, build_root, engine);
+}
+
+fn createHeadlessInstallerFromEngine(ctx: *const Context, config: CommandContext, build_root: []const u8, engine: []const u8) ![]const u8 {
     const filename = try std.mem.concat(ctx.allocator, u8, &.{
         try artifactAppFileName(ctx, config),
         "-Headless-Setup",
@@ -4030,6 +4034,11 @@ fn createHeadlessInstaller(ctx: *const Context, config: CommandContext, build_ro
     const output_path = try std.fs.path.join(ctx.allocator, &.{ build_root, filename });
     const metadata = try headlessInstallerMetadataJson(ctx, config);
     try writeConfiguredHeadlessInstaller(ctx, engine, metadata, output_path);
+    // Embedding application settings changes the signed bytes. Finalize the
+    // Windows signature before this path can be copied into release artifacts.
+    if (try windowsSigningConfig(ctx, config)) |signing| {
+        try windows_signing.signFile(windowsSigningRuntime(ctx), signing, build_root, output_path);
+    }
     if (builtin.os.tag == .macos) {
         // The reserved section preserves Mach-O load-command/file sizes.
         // Re-seal the executable after replacing its app-specific settings.
@@ -11899,6 +11908,65 @@ test "headless installer config patch preserves native file layout and rejects a
     try std.testing.expectError(error.HeadlessInstallerConfigSlotNotFound, headlessInstallerSlot("INVALID-ENGINE"));
     const duplicate = try std.mem.concat(allocator, u8, &.{ engine, engine });
     try std.testing.expectError(error.AmbiguousHeadlessInstallerConfigSlot, headlessInstallerSlot(duplicate));
+}
+
+test "Windows headless installers finalize metadata before signing and propagate signing failures" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{
+        .init = undefined,
+        .io = io,
+        .allocator = allocator,
+        .environ_map = &environment,
+        .self_exe_path = "",
+        .project_root = root_path,
+    };
+    const slot_size = headless_installer_slot_start.len + 8 + headless_installer_config_capacity + headless_installer_slot_end.len;
+    const engine = try allocator.alloc(u8, slot_size);
+    @memset(engine, 0);
+    @memcpy(engine[0..headless_installer_slot_start.len], headless_installer_slot_start);
+    @memcpy(engine[engine.len - headless_installer_slot_end.len ..], headless_installer_slot_end);
+    try tmp.dir.writeFile(io, .{ .sub_path = "source-headless.exe", .data = engine });
+    const engine_path = try std.fs.path.join(allocator, &.{ root_path, "source-headless.exe" });
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"app":{"name":"HeadlessSigning","identifier":"dev.example.headless-signing","version":"1.0.0"},
+        \\ "build":{"win":{"codesign":true,"signing":{"provider":"certificateStore",
+        \\   "certificateThumbprint":"0123456789abcdef0123456789abcdef01234567",
+        \\   "signtoolPath":"missing-signing-tool.exe","timestampServer":false}}},
+        \\ "release":{"baseUrl":"https://updates.example.test","headlessInstaller":{"enabled":true,
+        \\   "defaults":{"marker":"embedded-before-signing"}}}}
+    , .{});
+
+    for ([_]BuildEnvironment{ .canary, .stable }) |build_env| {
+        const config = CommandContext{ .raw_json = "", .root = root, .build_env = build_env };
+        // A signing failure must abort artifact publication. Inspect the failed
+        // build output to prove the application metadata was finalized first.
+        try std.testing.expectError(error.WindowsSigningToolNotFound, createHeadlessInstallerFromEngine(&ctx, config, root_path, engine_path));
+        const filename = try std.mem.concat(allocator, u8, &.{ try artifactAppFileName(&ctx, config), "-Headless-Setup.exe" });
+        const bytes = try tmp.dir.readFileAlloc(io, filename, allocator, .limited(2 * 1024 * 1024));
+        const slot = try headlessInstallerSlot(bytes);
+        const length_offset = slot + headless_installer_slot_start.len;
+        const length: usize = @intCast(std.mem.readInt(u64, bytes[length_offset..][0..8], .little));
+        const metadata = try std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes[length_offset + 8 ..][0..length], .{});
+        try std.testing.expectEqualStrings(buildEnvironmentName(build_env), getStringField(metadata, "channel").?);
+        try std.testing.expectEqualStrings("embedded-before-signing", metadata.object.get("defaults").?.object.get("marker").?.string);
+    }
+
+    // Dev builds and explicit opt-out never resolve the intentionally missing
+    // signing tool, and the cached source engine remains unchanged in all cases.
+    _ = try createHeadlessInstallerFromEngine(&ctx, .{ .raw_json = "", .root = root, .build_env = .dev }, root_path, engine_path);
+    root.object.getPtr("build").?.object.getPtr("win").?.object.getPtr("codesign").?.* = .{ .bool = false };
+    _ = try createHeadlessInstallerFromEngine(&ctx, .{ .raw_json = "", .root = root, .build_env = .stable }, root_path, engine_path);
+    const source = try tmp.dir.readFileAlloc(io, "source-headless.exe", allocator, .limited(2 * 1024 * 1024));
+    try std.testing.expectEqualSlices(u8, engine, source);
 }
 
 test "Linux bundle archives desktop entries independently of icon configuration" {
