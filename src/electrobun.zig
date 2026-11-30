@@ -7242,7 +7242,7 @@ fn copyStaticAssets(ctx: *const Context, root: std.json.Value, app_dir: []const 
         const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
         // Existing literal paths retain their old meaning, including names
         // containing characters such as brackets or braces.
-        const glob_spec = if (pathExists(ctx.io, source_path)) null else try copyGlobSpec(ctx.allocator, entry.key_ptr.*);
+        const glob_spec = if (copyLiteralSourceExists(ctx.io, source_path)) null else try copyGlobSpec(ctx.allocator, entry.key_ptr.*);
         if (glob_spec) |glob| {
             try copyGlobAssets(ctx, build, app_dir, glob, dest_path);
         } else {
@@ -7255,6 +7255,20 @@ const CopyGlob = struct {
     base: []const u8,
     pattern: []const u8,
 };
+
+fn copyLiteralSourceExists(io: std.Io, absolute_path: []const u8) bool {
+    if (builtin.os.tag == .windows) {
+        // These characters can occur in glob patterns but not literal Windows
+        // filenames. Passing them to accessAbsolute triggers OBJECT_NAME_INVALID
+        // and a Zig Debug panic, so only probe paths that could be literal.
+        const path = if (std.mem.startsWith(u8, absolute_path, "\\\\?\\") or
+            std.mem.startsWith(u8, absolute_path, "\\??\\")) absolute_path[4..] else absolute_path;
+        for (path) |byte| {
+            if (byte < 32 or std.mem.indexOfScalar(u8, "*?<>\"|", byte) != null) return false;
+        }
+    }
+    return pathExists(io, absolute_path);
+}
 
 // Glob destinations are directories. Preserve the part of each matched path
 // below the literal directory prefix: src/**/*.html -> views/a/index.html.
@@ -7423,6 +7437,48 @@ test "copy globs support Windows separators and skip generated output" {
     try std.testing.expect(!asset_glob.match(glob.pattern, "page-c1.html").matches());
 }
 
+test "copy globs avoid literal Windows filename probes for pattern characters" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    for ([_][]const u8{ "assets", "build/app" }) |directory| try tmp.dir.createDirPath(io, directory);
+    try tmp.dir.writeFile(io, .{ .sub_path = "assets/a.txt", .data = "MATCH" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "assets/b.txt", .data = "OTHER" });
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"bun":{"entrypoint":"main/index.ts"},"copy":{
+        \\  "assets/[?a].txt":"question", "assets/[*a].txt":"star",
+        \\  "assets/[<a].txt":"less", "assets/[>a].txt":"greater",
+        \\  "assets/[\"a].txt":"quote", "assets/[|a].txt":"pipe"
+        \\}}}
+    , .{});
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const app_dir = try std.fs.path.join(allocator, &.{ project_root, "build", "app" });
+    try copyStaticAssets(&ctx, config, app_dir);
+    for ([_][]const u8{ "question", "star", "less", "greater", "quote", "pipe" }) |destination| {
+        const matched_path = try std.fs.path.join(allocator, &.{ app_dir, destination, "a.txt" });
+        try std.testing.expectEqualStrings("MATCH", try std.Io.Dir.cwd().readFileAlloc(io, matched_path, allocator, .limited(1024)));
+        try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ app_dir, destination, "b.txt" })));
+    }
+    const roots = try collectWatchRoots(&ctx, config);
+    const assets_root = try std.fs.path.join(allocator, &.{ project_root, "assets" });
+    var found_assets_root = false;
+    for (roots.items) |root| {
+        if (outputPathsEqual(root, assets_root)) found_assets_root = true;
+    }
+    try std.testing.expect(found_assets_root);
+    if (builtin.os.tag == .windows) {
+        const literal_path = try std.fs.path.join(allocator, &.{ assets_root, "a.txt" });
+        const extended_path = try std.fmt.allocPrint(allocator, "\\\\?\\{s}", .{literal_path});
+        try std.testing.expect(copyLiteralSourceExists(io, extended_path));
+    }
+}
+
 test "copy globs reject no matches and unsafe paths" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -7453,6 +7509,11 @@ test "copy globs reject no matches and unsafe paths" {
     for ([_][]const u8{ "../**/*.html", "/tmp/*.html", "C:\\src\\*.html", "src/../*.html" }) |pattern| {
         try std.testing.expectError(error.UnsafeOutputPath, copyGlobSpec(allocator, pattern));
     }
+    const colon_pattern = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"copy":{"src/[a:].txt":"views"}}}
+    , .{});
+    try std.testing.expectError(error.UnsafeOutputPath, copyStaticAssets(&ctx, colon_pattern, app_dir));
+    try std.testing.expectError(error.UnsafeOutputPath, collectWatchRoots(&ctx, colon_pattern));
     try std.testing.expectError(error.InvalidCopyGlob, copyGlobSpec(allocator, "!src/**/*.html"));
     try std.testing.expect(!pathExists(io, app_dir));
 }
@@ -8571,7 +8632,7 @@ fn collectWatchRoots(ctx: *const Context, root: std.json.Value) !std.ArrayList([
         var it = copy.iterator();
         while (it.next()) |entry| {
             const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
-            const glob_spec = if (pathExists(ctx.io, source_path)) null else try copyGlobSpec(ctx.allocator, entry.key_ptr.*);
+            const glob_spec = if (copyLiteralSourceExists(ctx.io, source_path)) null else try copyGlobSpec(ctx.allocator, entry.key_ptr.*);
             if (glob_spec) |glob| {
                 try appendWatchRoot(ctx, &roots, try absoluteProjectPath(ctx, glob.base));
             } else {
