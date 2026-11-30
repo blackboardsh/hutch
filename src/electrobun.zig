@@ -7239,10 +7239,13 @@ fn copyStaticAssets(ctx: *const Context, root: std.json.Value, app_dir: []const 
         if (entry.value_ptr.* != .string) continue;
 
         const dest_path = try safeOutputJoin(ctx, app_dir, entry.value_ptr.*.string);
-        if (try copyGlobSpec(ctx.allocator, entry.key_ptr.*)) |glob| {
+        const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
+        // Existing literal paths retain their old meaning, including names
+        // containing characters such as brackets or braces.
+        const glob_spec = if (pathExists(ctx.io, source_path)) null else try copyGlobSpec(ctx.allocator, entry.key_ptr.*);
+        if (glob_spec) |glob| {
             try copyGlobAssets(ctx, build, app_dir, glob, dest_path);
         } else {
-            const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
             try copyPathWithin(ctx, app_dir, source_path, dest_path);
         }
     }
@@ -7267,9 +7270,12 @@ fn copyGlobSpec(allocator: std.mem.Allocator, source: []const u8) !?CopyGlob {
     if (pattern[0] == '!') return error.InvalidCopyGlob;
     const wildcard = std.mem.indexOfAny(u8, pattern, "*?[{").?;
     const slash = std.mem.lastIndexOfScalar(u8, pattern[0..wildcard], '/');
+    const relative_pattern = if (slash) |index| pattern[index + 1 ..] else pattern;
     return .{
         .base = if (slash) |index| pattern[0..index] else "",
-        .pattern = if (slash) |index| pattern[index + 1 ..] else pattern,
+        // Removing a directory prefix must not turn a filename beginning in
+        // ! into a negated pattern that selects unrelated files.
+        .pattern = if (relative_pattern[0] == '!') try std.fmt.allocPrint(allocator, "\\{s}", .{relative_pattern}) else relative_pattern,
     };
 }
 
@@ -7292,6 +7298,13 @@ fn copyGlobAssets(
         return if (err == error.FileNotFound) error.CopySourceMissing else err;
     };
     defer source_dir.close(ctx.io);
+    // The walker skips directory symlink entries, but an alias can also occur
+    // in the literal base or one of its ancestors. Compare against the canonical
+    // project root so invoking Hutch through a project-root alias remains valid.
+    const canonical_project_root = try std.Io.Dir.cwd().realPathFileAlloc(ctx.io, ctx.project_root, ctx.allocator);
+    const expected_source_root = try std.fs.path.resolve(ctx.allocator, &.{ canonical_project_root, glob.base });
+    const canonical_source_root = try source_dir.realPathFileAlloc(ctx.io, ".", ctx.allocator);
+    if (!outputPathsEqual(expected_source_root, canonical_source_root)) return error.CopyGlobDirectorySymlink;
     var walker = try source_dir.walkSelectively(ctx.allocator);
     defer {
         while (walker.stack.items.len > 0) walker.leave(ctx.io);
@@ -7467,6 +7480,116 @@ test "copy globs watch newly added files below their literal source prefix" {
     const after = try watchSignature(&ctx, config);
     try std.testing.expect(before != after);
     try std.testing.expectEqual(after, try watchSignature(&ctx, config));
+}
+
+test "copy globs preserve literal metacharacter paths and watch roots" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    for ([_][]const u8{ "assets[1]", "docs{old}", "build/app" }) |directory| try tmp.dir.createDirPath(io, directory);
+    for ([_][]const u8{ "assets[1]/icon[2].png", "assets[1]/theme{old}.css", "docs{old}/readme.txt" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = path });
+    }
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"bun":{"entrypoint":"main/index.ts"},"copy":{"assets[1]/icon[2].png":"renamed.png","assets[1]/theme{old}.css":"style.css","docs{old}":"docs"}}}
+    , .{});
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const app_dir = try std.fs.path.join(allocator, &.{ project_root, "build", "app" });
+    try copyStaticAssets(&ctx, config, app_dir);
+    for ([_]struct { source: []const u8, destination: []const u8 }{
+        .{ .source = "assets[1]/icon[2].png", .destination = "build/app/renamed.png" },
+        .{ .source = "assets[1]/theme{old}.css", .destination = "build/app/style.css" },
+        .{ .source = "docs{old}/readme.txt", .destination = "build/app/docs/readme.txt" },
+    }) |fixture| {
+        try std.testing.expectEqualStrings(fixture.source, try tmp.dir.readFileAlloc(io, fixture.destination, allocator, .limited(1024)));
+    }
+    const roots = try collectWatchRoots(&ctx, config);
+    const literal_parent = try std.fs.path.join(allocator, &.{ project_root, "assets[1]" });
+    var found_literal_parent = false;
+    for (roots.items) |root| {
+        if (outputPathsEqual(root, literal_parent)) found_literal_parent = true;
+    }
+    try std.testing.expect(found_literal_parent);
+}
+
+test "copy globs do not negate filenames after removing a directory prefix" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    for ([_][]const u8{ "assets", "build/app" }) |directory| try tmp.dir.createDirPath(io, directory);
+    for ([_][]const u8{ "assets/!keep.txt", "assets/ordinary.txt", "assets/other.css", "assets/.env" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = path });
+    }
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"copy":{"assets/!*.txt":"selected"}}}
+    , .{});
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const app_dir = try std.fs.path.join(allocator, &.{ project_root, "build", "app" });
+    try copyStaticAssets(&ctx, config, app_dir);
+    try std.testing.expectEqualStrings("assets/!keep.txt", try tmp.dir.readFileAlloc(io, "build/app/selected/!keep.txt", allocator, .limited(1024)));
+    for ([_][]const u8{ "ordinary.txt", "other.css", ".env" }) |name| {
+        try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ app_dir, "selected", name })));
+    }
+}
+
+test "copy globs reject directory aliases in their base but allow a project root alias" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_][]const u8{ "real/assets/nested", "real/build/app" }) |directory| try tmp.dir.createDirPath(io, directory);
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/assets/nested/theme.css", .data = "SOURCE" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/build/app/generated.css", .data = "GENERATED" });
+    for ([_]struct { target: []const u8, link: []const u8 }{
+        .{ .target = "build", .link = "real/build-alias" },
+        .{ .target = "assets", .link = "real/assets-alias" },
+        .{ .target = "../build", .link = "real/assets/output-link" },
+        .{ .target = "real", .link = "project-alias" },
+    }) |alias| {
+        tmp.dir.symLink(io, alias.target, alias.link, .{ .is_directory = true }) catch |err| {
+            if (builtin.os.tag == .windows and (err == error.AccessDenied or err == error.PermissionDenied)) return error.SkipZigTest;
+            return err;
+        };
+    }
+    const project_root = try tmp.dir.realPathFileAlloc(io, "real", allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const app_dir = try std.fs.path.join(allocator, &.{ project_root, "build", "app" });
+    for ([_][]const u8{
+        \\{"build":{"copy":{"build-alias/**/*.css":"copied"}}}
+        ,
+        \\{"build":{"copy":{"assets-alias/nested/*.css":"copied"}}}
+        ,
+    }) |json| {
+        const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        try std.testing.expectError(error.CopyGlobDirectorySymlink, copyStaticAssets(&ctx, config, app_dir));
+        try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ app_dir, "copied" })));
+    }
+    var aliased_ctx = ctx;
+    const fixture_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    aliased_ctx.project_root = try std.fs.path.join(allocator, &.{ fixture_root, "project-alias" });
+    const aliased_app_dir = try std.fs.path.join(allocator, &.{ aliased_ctx.project_root, "build", "app" });
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"copy":{"assets/**/*.css":"copied"}}}
+    , .{});
+    try copyStaticAssets(&aliased_ctx, config, aliased_app_dir);
+    try std.testing.expectEqualStrings("SOURCE", try tmp.dir.readFileAlloc(io, "real/build/app/copied/nested/theme.css", allocator, .limited(1024)));
+    try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ app_dir, "copied", "output-link" })));
 }
 
 fn appendSharedEsbuildOptions(
@@ -8447,10 +8570,11 @@ fn collectWatchRoots(ctx: *const Context, root: std.json.Value) !std.ArrayList([
     if (getObjectFieldFromObject(build, "copy")) |copy| {
         var it = copy.iterator();
         while (it.next()) |entry| {
-            if (try copyGlobSpec(ctx.allocator, entry.key_ptr.*)) |glob| {
+            const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
+            const glob_spec = if (pathExists(ctx.io, source_path)) null else try copyGlobSpec(ctx.allocator, entry.key_ptr.*);
+            if (glob_spec) |glob| {
                 try appendWatchRoot(ctx, &roots, try absoluteProjectPath(ctx, glob.base));
             } else {
-                const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
                 try appendWatchRoot(ctx, &roots, dirnameOrSelf(source_path));
             }
         }
