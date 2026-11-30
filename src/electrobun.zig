@@ -17,6 +17,7 @@ const windows_signing = @import("windows_signing.zig");
 const runtime_resolver = @import("runtime_resolver.zig");
 const config_runtime = @import("config_runtime.zig");
 const hutch_release = @import("version.zig");
+const asset_glob = @import("package_manager/support/artifacts/glob.zig");
 
 const load_config_template = @embedFile("electrobun_cli/load_config_helper.js");
 const run_hook_template = @embedFile("electrobun_cli/run_hook_helper.js");
@@ -7237,10 +7238,235 @@ fn copyStaticAssets(ctx: *const Context, root: std.json.Value, app_dir: []const 
     while (it.next()) |entry| {
         if (entry.value_ptr.* != .string) continue;
 
-        const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
         const dest_path = try safeOutputJoin(ctx, app_dir, entry.value_ptr.*.string);
-        try copyPathWithin(ctx, app_dir, source_path, dest_path);
+        if (try copyGlobSpec(ctx.allocator, entry.key_ptr.*)) |glob| {
+            try copyGlobAssets(ctx, build, app_dir, glob, dest_path);
+        } else {
+            const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
+            try copyPathWithin(ctx, app_dir, source_path, dest_path);
+        }
     }
+}
+
+const CopyGlob = struct {
+    base: []const u8,
+    pattern: []const u8,
+};
+
+// Glob destinations are directories. Preserve the part of each matched path
+// below the literal directory prefix: src/**/*.html -> views/a/index.html.
+fn copyGlobSpec(allocator: std.mem.Allocator, source: []const u8) !?CopyGlob {
+    if (std.mem.indexOfAny(u8, source, "*?[{") == null) return null;
+    const normalized = try allocator.dupe(u8, source);
+    std.mem.replaceScalar(u8, normalized, '\\', '/');
+    var pattern: []const u8 = normalized;
+    while (std.mem.startsWith(u8, pattern, "./")) pattern = pattern[2..];
+    try validateSafeRelativeOutputPath(pattern);
+    // Each copy entry selects files; exclusion-only keys have no destination
+    // semantics and must not silently invert the selection.
+    if (pattern[0] == '!') return error.InvalidCopyGlob;
+    const wildcard = std.mem.indexOfAny(u8, pattern, "*?[{").?;
+    const slash = std.mem.lastIndexOfScalar(u8, pattern[0..wildcard], '/');
+    return .{
+        .base = if (slash) |index| pattern[0..index] else "",
+        .pattern = if (slash) |index| pattern[index + 1 ..] else pattern,
+    };
+}
+
+fn copyGlobAssets(
+    ctx: *const Context,
+    build: std.json.ObjectMap,
+    app_dir: []const u8,
+    glob: CopyGlob,
+    dest_path: []const u8,
+) !void {
+    const source_root = try absoluteProjectPath(ctx, glob.base);
+    const build_root = try safeOutputJoin(ctx, ctx.project_root, getStringFieldFromObject(build, "buildFolder") orelse "build");
+    const artifact_root = try safeOutputJoin(ctx, ctx.project_root, getStringFieldFromObject(build, "artifactFolder") orelse "artifacts");
+    const excluded_roots = [_][]const u8{ app_dir, build_root, artifact_root };
+    for (excluded_roots) |excluded| {
+        if (outputPathsEqual(source_root, excluded) or outputPathHasParent(source_root, excluded)) return error.CopySourceMissing;
+    }
+    var source_dir = std.Io.Dir.openDirAbsolute(ctx.io, source_root, .{ .iterate = true }) catch |err| {
+        ctx.writeStderr("hutch electrobun: copy glob directory is unavailable: {s}\n", .{source_root});
+        return if (err == error.FileNotFound) error.CopySourceMissing else err;
+    };
+    defer source_dir.close(ctx.io);
+    var walker = try source_dir.walkSelectively(ctx.allocator);
+    defer {
+        while (walker.stack.items.len > 0) walker.leave(ctx.io);
+        walker.deinit();
+    }
+    var matches: std.ArrayList([]const u8) = .empty;
+    defer matches.deinit(ctx.allocator);
+    while (try walker.next(ctx.io)) |entry| {
+        const source_file = try std.fs.path.join(ctx.allocator, &.{ source_root, entry.path });
+        var excluded = false;
+        for (excluded_roots) |output| {
+            if (outputPathsEqual(source_file, output) or outputPathHasParent(source_file, output)) {
+                excluded = true;
+                break;
+            }
+        }
+        if (excluded) continue;
+        if (entry.kind == .directory) {
+            try walker.enter(ctx.io, entry);
+            continue;
+        }
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!asset_glob.match(glob.pattern, entry.path).matches()) continue;
+        // Do not follow directory symlinks, including cycles and output aliases.
+        if (entry.kind == .sym_link and (try std.Io.Dir.cwd().statFile(ctx.io, source_file, .{})).kind != .file) continue;
+        try matches.append(ctx.allocator, try ctx.allocator.dupe(u8, entry.path));
+    }
+    if (matches.items.len == 0) {
+        ctx.writeStderr("hutch electrobun: copy glob matched no files: {s}/{s}\n", .{ glob.base, glob.pattern });
+        return error.CopySourceMissing;
+    }
+    std.mem.sort([]const u8, matches.items, {}, struct {
+        fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+            return std.mem.lessThan(u8, left, right);
+        }
+    }.lessThan);
+    // Snapshot the selection before writing, and retain the same output path
+    // checks as literal copies for every matched file.
+    for (matches.items) |relative| {
+        const source_file = try std.fs.path.join(ctx.allocator, &.{ source_root, relative });
+        const destination = try safeOutputJoin(ctx, dest_path, relative);
+        try copyPathWithin(ctx, app_dir, source_file, destination);
+    }
+}
+
+test "copy globs preserve brace matches and literal copy behavior" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    for ([_][]const u8{ "src/nested", "assets", "build/app" }) |directory| try tmp.dir.createDirPath(io, directory);
+    for ([_][]const u8{ "src/index.html", "src/.hidden.css", "src/nested/style.css", "src/nested/app.js", "assets/logo.txt" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = path });
+    }
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"copy":{"src/**/*.{html,css}":"views","assets":"assets","src/nested/app.js":"renamed.js"}}}
+    , .{});
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const app_dir = try std.fs.path.join(allocator, &.{ project_root, "build", "app" });
+    try copyStaticAssets(&ctx, config, app_dir);
+    for ([_]struct { source: []const u8, destination: []const u8 }{
+        .{ .source = "src/index.html", .destination = "build/app/views/index.html" },
+        .{ .source = "src/.hidden.css", .destination = "build/app/views/.hidden.css" },
+        .{ .source = "src/nested/style.css", .destination = "build/app/views/nested/style.css" },
+        .{ .source = "assets/logo.txt", .destination = "build/app/assets/logo.txt" },
+        .{ .source = "src/nested/app.js", .destination = "build/app/renamed.js" },
+    }) |fixture| {
+        const actual = try tmp.dir.readFileAlloc(io, fixture.destination, allocator, .limited(1024));
+        try std.testing.expectEqualStrings(fixture.source, actual);
+    }
+    try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ app_dir, "views", "nested", "app.js" })));
+    const roots = try collectWatchRoots(&ctx, config);
+    const expected_root = try std.fs.path.join(allocator, &.{ project_root, "src" });
+    var found_source_root = false;
+    for (roots.items) |root| {
+        try std.testing.expect(std.mem.indexOfAny(u8, root, "*?{") == null);
+        if (outputPathsEqual(root, expected_root)) found_source_root = true;
+    }
+    try std.testing.expect(found_source_root);
+}
+
+test "copy globs support Windows separators and skip generated output" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    for ([_][]const u8{ "src/nested", "out/app", "dist" }) |directory| try tmp.dir.createDirPath(io, directory);
+    for ([_][]const u8{ "src/root.css", "src/nested/theme.css", "root.html", "out/app/old.html", "dist/old.html" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = path });
+    }
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"buildFolder":"out","artifactFolder":"dist","copy":{"src\\**\\*.css":"styles","**/*.html":"pages"}}}
+    , .{});
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const app_dir = try std.fs.path.join(allocator, &.{ project_root, "out", "app" });
+    try copyStaticAssets(&ctx, config, app_dir);
+    for ([_][]const u8{ "styles/root.css", "styles/nested/theme.css", "pages/root.html" }) |relative| {
+        try std.testing.expect(pathExists(io, try std.fs.path.join(allocator, &.{ app_dir, relative })));
+    }
+    try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ app_dir, "pages", "out" })));
+    try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ app_dir, "pages", "dist" })));
+    const glob = (try copyGlobSpec(allocator, "./src/page-[ab]?.{html,css}")).?;
+    try std.testing.expectEqualStrings("src", glob.base);
+    try std.testing.expect(asset_glob.match(glob.pattern, "page-a1.html").matches());
+    try std.testing.expect(!asset_glob.match(glob.pattern, "nested/page-a1.html").matches());
+    try std.testing.expect(!asset_glob.match(glob.pattern, "page-c1.html").matches());
+}
+
+test "copy globs reject no matches and unsafe paths" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.ts", .data = "SOURCE" });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const app_dir = try std.fs.path.join(allocator, &.{ project_root, "build", "app" });
+    for ([_][]const u8{
+        \\{"build":{"copy":{"src/**/*.html":"views"}}}
+        ,
+        \\{"build":{"copy":{"missing/**/*.html":"views"}}}
+        ,
+    }) |json| {
+        const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        try std.testing.expectError(error.CopySourceMissing, copyStaticAssets(&ctx, config, app_dir));
+    }
+    const unsafe = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"copy":{"src/**/*.ts":"../escape"}}}
+    , .{});
+    try std.testing.expectError(error.UnsafeOutputPath, copyStaticAssets(&ctx, unsafe, app_dir));
+    for ([_][]const u8{ "../**/*.html", "/tmp/*.html", "C:\\src\\*.html", "src/../*.html" }) |pattern| {
+        try std.testing.expectError(error.UnsafeOutputPath, copyGlobSpec(allocator, pattern));
+    }
+    try std.testing.expectError(error.InvalidCopyGlob, copyGlobSpec(allocator, "!src/**/*.html"));
+    try std.testing.expect(!pathExists(io, app_dir));
+}
+
+test "copy globs watch newly added files below their literal source prefix" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    try tmp.dir.createDirPath(io, "assets/nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "assets/first.css", .data = "first" });
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"bun":{"entrypoint":"main/index.ts"},"copy":{"assets/**/*.css":"styles"}}}
+    , .{});
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var init: std.process.Init = undefined;
+    init.gpa = std.testing.allocator;
+    const ctx = Context{ .init = init, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const before = try watchSignature(&ctx, config);
+    try tmp.dir.writeFile(io, .{ .sub_path = "assets/nested/added.css", .data = "new stylesheet" });
+    const after = try watchSignature(&ctx, config);
+    try std.testing.expect(before != after);
+    try std.testing.expectEqual(after, try watchSignature(&ctx, config));
 }
 
 fn appendSharedEsbuildOptions(
@@ -8221,8 +8447,12 @@ fn collectWatchRoots(ctx: *const Context, root: std.json.Value) !std.ArrayList([
     if (getObjectFieldFromObject(build, "copy")) |copy| {
         var it = copy.iterator();
         while (it.next()) |entry| {
-            const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
-            try appendWatchRoot(ctx, &roots, dirnameOrSelf(source_path));
+            if (try copyGlobSpec(ctx.allocator, entry.key_ptr.*)) |glob| {
+                try appendWatchRoot(ctx, &roots, try absoluteProjectPath(ctx, glob.base));
+            } else {
+                const source_path = try absoluteProjectPath(ctx, entry.key_ptr.*);
+                try appendWatchRoot(ctx, &roots, dirnameOrSelf(source_path));
+            }
         }
     }
 
@@ -9567,9 +9797,10 @@ const cef_helper_suffixes = [_][]const u8{
 };
 
 // libNativeWrapper.dll is delay-linked against libcef.dll and checks for CEF
-// beside the main executable before initializing it. Keep these root copies in
-// sync with Electrobun's TypeScript packager while retaining the complete cef/
-// directory for resources and locales.
+// beside the main executable before initializing it. DLLs, ICU and V8 data
+// live there once; resources and locales remain under cef/, matching the
+// native wrapper's resources_dir_path. Keep the Vulkan manifest beside its DLL
+// because its library_path is relative to that manifest.
 const windows_cef_root_files = [_][]const u8{
     "libcef.dll",
     "chrome_elf.dll",
@@ -9581,9 +9812,18 @@ const windows_cef_root_files = [_][]const u8{
     "vk_swiftshader.dll",
     "vulkan-1.dll",
     "icudtl.dat",
-    "chrome_100_percent.pak",
-    "resources.pak",
     "v8_context_snapshot.bin",
+    "vk_swiftshader_icd.json",
+};
+
+// CEF also loads these resources beside its executable despite the configured
+// resources_dir_path. Windows runtime validation without the root copies logs
+// missing resources and extension-manifest errors, so retain both locations,
+// including the 200% resource pack for high-DPI executable-relative lookups.
+const windows_cef_shared_resources = [_][]const u8{
+    "chrome_100_percent.pak",
+    "chrome_200_percent.pak",
+    "resources.pak",
 };
 
 const linux_cef_shared_libraries = [_][]const u8{
@@ -9607,9 +9847,20 @@ const linux_cef_root_resources = [_][]const u8{
 };
 
 fn copyWindowsBundledCef(ctx: *const Context, bundle: AppBundlePaths, platform_paths: PlatformPaths, main_process: MainProcess) !void {
-    try copyPath(ctx, platform_paths.cef_dir, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, "cef" }));
+    const cef_dest = try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, "cef" });
+    var source_dir = try std.Io.Dir.openDirAbsolute(ctx.io, platform_paths.cef_dir, .{ .iterate = true });
+    defer source_dir.close(ctx.io);
+    var entries = source_dir.iterate();
+    while (try entries.next(ctx.io)) |entry| {
+        const beside_executable = for (windows_cef_root_files) |file_name| {
+            if (std.mem.eql(u8, entry.name, file_name)) break true;
+        } else false;
+        const source_path = try std.fs.path.join(ctx.allocator, &.{ platform_paths.cef_dir, entry.name });
+        const destination = try std.fs.path.join(ctx.allocator, &.{ if (beside_executable) bundle.exec_dir else cef_dest, entry.name });
+        try copyPath(ctx, source_path, destination);
+    }
 
-    for (windows_cef_root_files) |file_name| {
+    for (windows_cef_shared_resources) |file_name| {
         const source_path = try std.fs.path.join(ctx.allocator, &.{ platform_paths.cef_dir, file_name });
         if (pathExists(ctx.io, source_path)) {
             try copyPath(ctx, source_path, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, file_name }));
@@ -9844,6 +10095,12 @@ test "bundled CEF layouts match the native wrapper contract" {
         try tmp.dir.writeFile(io, .{ .sub_path = source_sub_path, .data = file_name });
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "platform/cef/icudtl.dat", .data = "icu" });
+    const windows_resources = [_][]const u8{ "resources.pak", "chrome_100_percent.pak", "chrome_200_percent.pak" };
+    for (windows_resources) |file_name| {
+        const sub_path = try std.fs.path.join(std.testing.allocator, &.{ "platform", "cef", file_name });
+        defer std.testing.allocator.free(sub_path);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = file_name });
+    }
     try tmp.dir.createDirPath(io, "platform/cef/locales");
     try tmp.dir.writeFile(io, .{ .sub_path = "platform/cef/locales/en-US.pak", .data = "locale" });
     try tmp.dir.writeFile(io, .{ .sub_path = "platform/cef/Resources/locales/en-US.pak", .data = "locale" });
@@ -9905,6 +10162,16 @@ test "bundled CEF layouts match the native wrapper contract" {
 
     for (windows_cef_root_files) |file_name| {
         try std.testing.expect(pathExists(io, try std.fs.path.join(allocator, &.{ exec_dir, file_name })));
+        try std.testing.expect(!pathExists(io, try std.fs.path.join(allocator, &.{ exec_dir, "cef", file_name })));
+        try std.testing.expect(pathExists(io, try std.fs.path.join(allocator, &.{ cef_dir, file_name })));
+    }
+    for (windows_resources) |file_name| {
+        const resource_path = try std.fs.path.join(allocator, &.{ exec_dir, "cef", file_name });
+        const root_path = try std.fs.path.join(allocator, &.{ exec_dir, file_name });
+        const resource_bytes = try std.Io.Dir.cwd().readFileAlloc(io, resource_path, allocator, .limited(100));
+        try std.testing.expectEqualStrings(file_name, resource_bytes);
+        const root_bytes = try std.Io.Dir.cwd().readFileAlloc(io, root_path, allocator, .limited(100));
+        try std.testing.expectEqualStrings(file_name, root_bytes);
     }
     try std.testing.expect(pathExists(io, try std.fs.path.join(allocator, &.{ exec_dir, "cef", "Resources", "locales", "en-US.pak" })));
     for (cef_helper_suffixes) |suffix| {
