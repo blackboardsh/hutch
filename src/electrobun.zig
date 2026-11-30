@@ -3478,16 +3478,155 @@ fn createDmg(ctx: *const Context, config: CommandContext, bundle: AppBundlePaths
         std.Io.Dir.cwd().deleteFile(ctx.io, creation_path) catch {};
     }
     ctx.writeStdout("creating macOS disk image...\n", .{});
-    try runReleaseCommand(
-        ctx,
-        &.{ "hdiutil", "create", "-volname", volume_name, "-srcfolder", staging, "-ov", "-format", "ULFO", creation_path },
-        ctx.project_root,
-        null,
-    );
+    var command = DmgCreationCommand{};
+    try runDmgCreation(ctx, &.{ "hdiutil", "create", "-volname", volume_name, "-srcfolder", staging, "-ov", "-format", "ULFO", creation_path }, &command);
     if (!std.mem.eql(u8, creation_path, output_path)) {
         try std.Io.Dir.cwd().rename(creation_path, std.Io.Dir.cwd(), output_path, ctx.io);
     }
     return output_path;
+}
+
+const DmgCreationCommand = struct {
+    fn run(_: *@This(), ctx: *const Context, argv: []const []const u8) !std.process.RunResult {
+        return std.process.run(ctx.allocator, ctx.io, .{
+            .argv = argv,
+            .cwd = .{ .path = ctx.project_root },
+            .environ_map = ctx.environ_map,
+            .create_no_window = true,
+            .stdout_limit = .limited(1024 * 1024),
+            .stderr_limit = .limited(1024 * 1024),
+        });
+    }
+
+    fn wait(_: *@This(), ctx: *const Context, milliseconds: i64) !void {
+        try std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(milliseconds), .awake);
+    }
+};
+
+fn runDmgCreation(ctx: *const Context, argv: []const []const u8, command: anytype) !void {
+    // hdiutil can briefly report a busy disk-image service after a prior image
+    // was detached. Only retry this specific create failure; never detach or
+    // kill unrelated volumes/processes, and keep every attempt's diagnostics.
+    const delays_ms = [_]i64{ 1000, 2000, 4000 };
+    for (0..delays_ms.len + 1) |attempt| {
+        const result = try command.run(ctx, argv);
+        defer ctx.allocator.free(result.stdout);
+        defer ctx.allocator.free(result.stderr);
+        if (result.stdout.len > 0) ctx.writeStdout("{s}", .{result.stdout});
+        if (result.stderr.len > 0) ctx.writeStderr("{s}", .{result.stderr});
+        if (result.term.success()) return;
+        var busy = false;
+        if (result.term == .exited) {
+            var lines = std.mem.splitScalar(u8, result.stderr, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), "hdiutil: create failed - Resource busy")) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+        if (!busy or attempt == delays_ms.len) {
+            ctx.writeStderr("hutch electrobun: hdiutil create failed after {d} attempt(s)\n", .{attempt + 1});
+            return error.ReleaseCommandFailed;
+        }
+        ctx.writeStderr("hutch electrobun: hdiutil create reported Resource busy; retrying in {d} ms ({d}/{d})\n", .{
+            delays_ms[attempt], attempt + 2, delays_ms.len + 1,
+        });
+        try command.wait(ctx, delays_ms[attempt]);
+    }
+    unreachable;
+}
+
+const DmgCreationTestCommand = struct {
+    failures: usize,
+    failure_stderr: []const u8 = "hdiutil: create failed - Resource busy\n",
+    failure_term: std.process.Child.Term = .{ .exited = 1 },
+    attempts: usize = 0,
+    delays: std.ArrayList(i64) = .empty,
+    forward_success: bool = false,
+
+    fn run(self: *@This(), ctx: *const Context, argv: []const []const u8) !std.process.RunResult {
+        try std.testing.expectEqualStrings("create", argv[1]);
+        self.attempts += 1;
+        if (self.attempts > self.failures and self.forward_success) {
+            var actual = DmgCreationCommand{};
+            return actual.run(ctx, argv);
+        }
+        return .{
+            .term = if (self.attempts > self.failures) .{ .exited = 0 } else self.failure_term,
+            .stdout = try ctx.allocator.dupe(u8, ""),
+            .stderr = try ctx.allocator.dupe(u8, if (self.attempts > self.failures) "" else self.failure_stderr),
+        };
+    }
+
+    fn wait(self: *@This(), ctx: *const Context, milliseconds: i64) !void {
+        try self.delays.append(ctx.allocator, milliseconds);
+    }
+};
+
+test "dmg creation retries transient busy failures and stops immediately on success" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = std.testing.io, .allocator = std.testing.allocator, .environ_map = &environment, .self_exe_path = "", .project_root = "" };
+    var command = DmgCreationTestCommand{ .failures = 2 };
+    defer command.delays.deinit(ctx.allocator);
+    try runDmgCreation(&ctx, &.{ "hdiutil", "create", "fixture.dmg" }, &command);
+    try std.testing.expectEqual(@as(usize, 3), command.attempts);
+    try std.testing.expectEqualSlices(i64, &.{ 1000, 2000 }, command.delays.items);
+}
+
+test "dmg creation exhausts bounded busy retries and retains failure" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = std.testing.io, .allocator = std.testing.allocator, .environ_map = &environment, .self_exe_path = "", .project_root = "" };
+    var command = DmgCreationTestCommand{ .failures = 10 };
+    defer command.delays.deinit(ctx.allocator);
+    try std.testing.expectError(error.ReleaseCommandFailed, runDmgCreation(&ctx, &.{ "hdiutil", "create", "fixture.dmg" }, &command));
+    try std.testing.expectEqual(@as(usize, 4), command.attempts);
+    try std.testing.expectEqualSlices(i64, &.{ 1000, 2000, 4000 }, command.delays.items);
+}
+
+test "dmg creation never retries unrelated failures or abnormal termination" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    const ctx = Context{ .init = undefined, .io = std.testing.io, .allocator = std.testing.allocator, .environ_map = &environment, .self_exe_path = "", .project_root = "" };
+    for ([_]DmgCreationTestCommand{
+        .{ .failures = 10, .failure_stderr = "hdiutil: create failed - No space left on device\n" },
+        .{ .failures = 10, .failure_stderr = "hdiutil: could not create Resource busy.dmg - Permission denied\n" },
+        .{ .failures = 10, .failure_stderr = "another error mentioned hdiutil: create failed - Resource busy\n" },
+        .{ .failures = 10, .failure_term = .{ .unknown = 1 } },
+    }) |scenario| {
+        var command = scenario;
+        defer command.delays.deinit(ctx.allocator);
+        try std.testing.expectError(error.ReleaseCommandFailed, runDmgCreation(&ctx, &.{ "hdiutil", "create", "fixture.dmg" }, &command));
+        try std.testing.expectEqual(@as(usize, 1), command.attempts);
+        try std.testing.expectEqual(@as(usize, 0), command.delays.items.len);
+    }
+}
+
+test "dmg creation signs and verifies a real image after an injected busy failure" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    try tmp.dir.createDir(io, "source", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "source/fixture.txt", .data = "DMG signing regression\n" });
+    const image = try std.fs.path.join(allocator, &.{ root, "fixture.dmg" });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    try environment.put("ELECTROBUN_DEVELOPER_ID", "-");
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "hutch", .project_root = root };
+    var command = DmgCreationTestCommand{ .failures = 1, .forward_success = true };
+    try runDmgCreation(&ctx, &.{ "/usr/bin/hdiutil", "create", "-volname", "Hutch DMG test", "-srcfolder", "source", "-ov", "-format", "ULFO", image }, &command);
+    try std.testing.expect(command.attempts >= 2);
+    try std.testing.expect(pathExists(io, image));
+    try codesignDmg(&ctx, image);
+    try runReleaseCommand(&ctx, &.{ "/usr/bin/codesign", "--verify", "--strict", image }, root, null);
 }
 
 fn dmgVolumeName(ctx: *const Context, config: CommandContext) ![]const u8 {
