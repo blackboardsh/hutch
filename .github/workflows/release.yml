@@ -190,6 +190,7 @@ jobs:
           ./vendors/zig/zig build test --test-timeout 120s --summary all
           node --test scripts/zig-tls-patch.test.js
           node scripts/native-tls-security-smoke.mjs
+          node --test tests/release-store-proxy.test.mjs
           node --test scripts/zig-host-architecture.test.js scripts/r2-settings.test.js scripts/release-contract.test.js scripts/release-version.test.js scripts/verify-linux-glibc.test.js scripts/verify-macos-deployment-target.test.js
           node scripts/local-stack.test.js
           node --test --test-concurrency=1 tests/storage-contract.test.js tests/electrobun/default-runtime.test.js
@@ -228,6 +229,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Hutch Zig TLS patch tests failed" }
           node scripts/native-tls-security-smoke.mjs
           if ($LASTEXITCODE -ne 0) { throw "Hutch native TLS security tests failed" }
+          node --test tests/release-store-proxy.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Hutch release store proxy tests failed" }
           node --test scripts/zig-host-architecture.test.js scripts/r2-settings.test.js scripts/release-contract.test.js scripts/release-version.test.js scripts/windows-installer-architecture.test.js
           if ($LASTEXITCODE -ne 0) { throw "Hutch release tests failed" }
           node scripts/local-stack.test.js
