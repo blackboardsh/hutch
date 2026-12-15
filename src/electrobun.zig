@@ -386,7 +386,7 @@ fn printHelp(writer: anytype) !void {
         \\  hutch electrobun dev [--env=dev|canary|stable] [--watch] [--inspect[=address]|--inspect-wait[=address]|--inspect-brk[=address]]
         \\
         \\Notes:
-        \\  - --arch selects a same-OS target; cross-architecture app builds support Zig, Bun, and pinned Cottontail main processes.
+        \\  - --arch selects a same-OS target; cross-architecture app builds support Hop, Zig, Bun, and pinned Cottontail main processes.
         \\  - Build tools always run on the host; config and hooks receive ELECTROBUN_ARCH and ELECTROBUN_HOST_ARCH.
         \\  - update rewrites the nearest parent hutch.config.ts to the latest stable exact version, then runs sync.
         \\  - upload discovers release artifacts and stages them in Electrobun Managed Deploys; deploy is an alias.
@@ -444,8 +444,8 @@ fn parseBuildTarget(args: []const [:0]const u8) !ElectrobunTarget {
 fn validateBuildTarget(ctx: *const Context, root: std.json.Value) !void {
     if (ctx.target.isNative()) return;
     const main_process = try getMainProcess(root);
-    if (main_process != .zig and main_process != .bun and main_process != .cottontail) {
-        ctx.writeStderr("hutch electrobun: cross-architecture builds currently support Zig, Bun, and pinned Cottontail main processes; other main processes need target toolchain support\n", .{});
+    if (main_process != .zig and main_process != .bun and main_process != .cottontail and main_process != .hop) {
+        ctx.writeStderr("hutch electrobun: cross-architecture builds currently support Hop, Zig, Bun, and pinned Cottontail main processes; other main processes need target toolchain support\n", .{});
         return error.UnsupportedCrossArchitectureMainProcess;
     }
     if (flatpakEnabled(root)) {
@@ -2640,6 +2640,33 @@ test "expanded macOS packaging preserves the runnable payload while default pack
     try std.testing.expectEqualStrings("SIGNED PAYLOAD ARCHIVE", archive);
 }
 
+// Use the Hop app's own artwork when the project has no custom icon set.
+fn hopIconSet(ctx: *const Context, bundle: AppBundlePaths) ![]const u8 {
+    const temp = try ensureCliTempDir(ctx);
+    const icons = try std.fs.path.join(ctx.allocator, &.{ temp, "Hop.iconset" });
+    try createOutputDirWithin(ctx, temp, icons);
+    const png = try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "icon.png" });
+    for ([_]usize{ 16, 32, 128, 256, 512 }) |points| {
+        for ([_]usize{ 1, 2 }) |scale| {
+            const size = try std.fmt.allocPrint(ctx.allocator, "{d}", .{points * scale});
+            const filename = try std.fmt.allocPrint(ctx.allocator, "icon_{d}x{d}{s}.png", .{ points, points, if (scale == 2) "@2x" else "" });
+            const output = try std.fs.path.join(ctx.allocator, &.{ icons, filename });
+            const result = try std.process.run(ctx.allocator, ctx.io, .{
+                .argv = &.{ "/usr/bin/sips", "-z", size, size, png, "--out", output },
+                .cwd = .{ .path = ctx.project_root },
+                .environ_map = ctx.environ_map,
+            });
+            defer ctx.allocator.free(result.stdout);
+            defer ctx.allocator.free(result.stderr);
+            if (termExitCode(result.term) != 0) {
+                ctx.writeStderr("hutch electrobun: could not resize {s}: {s}\n", .{ png, result.stderr });
+                return error.ReleaseCommandFailed;
+            }
+        }
+    }
+    return icons;
+}
+
 fn installBundleAssets(
     ctx: *const Context,
     config: CommandContext,
@@ -2650,7 +2677,9 @@ fn installBundleAssets(
         .macos => {
             const platform = platformBuildObject(config.root) orelse return;
             if (getStringFieldFromObject(platform, "icons")) |icons| {
-                const source = try absoluteProjectPath(ctx, icons);
+                var source = try absoluteProjectPath(ctx, icons);
+                if (std.mem.eql(u8, icons, "icon.iconset") and !pathExists(ctx.io, source) and try getMainProcess(config.root) == .hop)
+                    source = try hopIconSet(ctx, bundle);
                 if (!pathExists(ctx.io, source)) {
                     ctx.writeStderr("hutch electrobun: macOS icon source not found: {s}\n", .{source});
                 } else {
@@ -6347,24 +6376,88 @@ fn copyBundledUninstallManager(
     );
 }
 
-// The compiler runs upstream. Use the target devkit's prebuilt host and
-// preserve the exact Wasm and resources from the same preview snapshot.
+// Both Hop runners include GPU UI. Only the full runner accepts scene submissions.
+fn hopThunderEnabled(root: std.json.Value) !bool {
+    const platform = platformBuildObject(root) orelse return true;
+    const option = platform.get("bundleThunder") orelse return true;
+    if (option != .bool) return error.InvalidBundleThunder;
+    return option.bool;
+}
+
+fn compileHop(ctx: *const Context, devkit: []const u8, source: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, source, ".wasm")) return source;
+    if (!std.mem.endsWith(u8, source, ".ts")) return error.InvalidHopEntrypoint;
+    const compiler = try std.fs.path.join(ctx.allocator, &.{ devkit, "hop-compiler.mjs" });
+    if (!pathExists(ctx.io, compiler)) {
+        ctx.writeStderr("hutch electrobun: devkit has no Hop compiler at {s}\n", .{compiler});
+        return error.MissingHopCompiler;
+    }
+    const output = try std.fs.path.join(ctx.allocator, &.{ try ensureCliTempDir(ctx), "main.wasm" });
+    const runtime = try resolveHelperRuntime(ctx);
+    defer runtime.close(ctx.io);
+    const result = try std.process.run(ctx.allocator, ctx.io, .{
+        .argv = &.{ runtime.executable, compiler, source, output },
+        .cwd = .{ .path = ctx.project_root },
+        .environ_map = ctx.environ_map,
+        .create_no_window = true,
+    });
+    defer ctx.allocator.free(result.stdout);
+    defer ctx.allocator.free(result.stderr);
+    if (termExitCode(result.term) != 0) {
+        ctx.writeStderr("{s}{s}", .{ result.stdout, result.stderr });
+        return error.HopCompilationFailed;
+    }
+    return output;
+}
+
+fn hasHopScene(html: []const u8) bool {
+    var rest = html;
+    while (std.mem.indexOfScalar(u8, rest, '<')) |start| {
+        rest = rest[start + 1 ..];
+        if (std.mem.startsWith(u8, rest, "!--")) {
+            const end = std.mem.indexOf(u8, rest, "-->") orelse return false;
+            rest = rest[end + 3 ..];
+        } else if (std.mem.startsWith(u8, rest, "gpuview") and rest.len > 7 and
+            (std.ascii.isWhitespace(rest[7]) or rest[7] == '>' or rest[7] == '/')) return true;
+    }
+    return false;
+}
+
+test "Hop source skips commented and unrelated scene tags" {
+    try std.testing.expect(!hasHopScene("<!-- <gpuview/> --><gpuviewer></gpuviewer>"));
+    try std.testing.expect(hasHopScene("<!-- <gpuview/> --> <gpuview id='scene'>"));
+    try std.testing.expect(hasHopScene("<gpuview/>"));
+}
+
 fn packageHop(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, bundle: AppBundlePaths) !void {
-    const runner = try std.fs.path.join(ctx.allocator, &.{ dirnameOrSelf(paths.launcher), executableFileName("hop") });
+    const devkit = dirnameOrSelf(paths.launcher);
+    const thunder = try hopThunderEnabled(root);
+    const runner = try std.fs.path.join(ctx.allocator, &.{ devkit, if (thunder) executableFileName("hop") else executableFileName("hop-ui") });
     if (!pathExists(ctx.io, runner)) {
         ctx.writeStderr("hutch electrobun: target devkit has no Hop runner at {s}\n", .{runner});
         return error.MissingHopRunner;
     }
-    if (!pathExists(ctx.io, paths.wgpu_lib)) return error.MissingHopGpuRuntime;
     const source = try resolveMainEntrypoint(ctx, root, .hop);
-    const wasm = try std.Io.Dir.cwd().readFileAlloc(ctx.io, source, ctx.allocator, .limited(16 << 20));
+    const module = try compileHop(ctx, devkit, source);
+    const wasm = try std.Io.Dir.cwd().readFileAlloc(ctx.io, module, ctx.allocator, .limited(16 << 20));
     if (!std.mem.startsWith(u8, wasm, "\x00asm\x01\x00\x00\x00")) return error.InvalidHopModule;
     try copyPath(ctx, runner, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, executableFileName("hop") }));
     const output = try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "main.wasm" });
     try ensureOutputTargetWithin(ctx, bundle.resources_dir, output);
     try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = output, .data = wasm });
-    for ([_][]const u8{ "view.html", "style.css", "icon.png" }) |file| {
-        try copyPath(ctx, try std.fs.path.join(ctx.allocator, &.{ dirnameOrSelf(source), file }), try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, file }));
+    const build = getObjectField(root, "build") orelse return error.InvalidConfig;
+    const view = if (getObjectFieldFromObject(build, "hop")) |hop| getStringFieldFromObject(hop, "view") else null;
+    for ([_][]const u8{ "view.html", "style.css", if (builtin.os.tag == .windows) "icon.ico" else "icon.png" }) |file| {
+        const is_view = std.mem.eql(u8, file, "view.html");
+        const input = if (is_view and view != null) try absoluteProjectPath(ctx, view.?) else try std.fs.path.join(ctx.allocator, &.{ dirnameOrSelf(source), file });
+        if (is_view and !thunder) {
+            const html = try std.Io.Dir.cwd().readFileAlloc(ctx.io, input, ctx.allocator, .limited(16 << 20));
+            if (hasHopScene(html)) {
+                ctx.writeStderr("hutch electrobun: enable bundleThunder to use <gpuview> in {s}\n", .{input});
+                return error.HopRequiresThunder;
+            }
+        }
+        try copyPath(ctx, input, try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, file }));
     }
 }
 
@@ -6424,11 +6517,9 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     }
     try copyBundledPreloadScripts(ctx, bundle, platform_paths);
 
-    if ((main_process != .hop and bundleUsesWgpu(config.root)) and pathExists(ctx.io, platform_paths.wgpu_lib)) {
+    if (main_process != .hop and bundleUsesWgpu(config.root) and pathExists(ctx.io, platform_paths.wgpu_lib)) {
         try copyPath(ctx, platform_paths.wgpu_lib, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.wgpu_lib) }));
         for (platform_paths.wgpu_auxiliary_libraries) |library| {
-            // The Zig Hop host already links the UI engine.
-            if (main_process == .hop and std.mem.eql(u8, std.fs.path.basename(library), "libElectrobunUI.dylib")) continue;
             try copyPath(ctx, library, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(library) }));
         }
     }
@@ -8115,7 +8206,7 @@ fn resolveMainEntrypoint(ctx: *const Context, root: std.json.Value, main_process
             }
             break :blk "src/bun/index.ts";
         },
-        .hop => if (getObjectFieldFromObject(build, "hop")) |hop| getStringFieldFromObject(hop, "entrypoint") orelse "src/hop/main.wasm" else "src/hop/main.wasm",
+        .hop => if (getObjectFieldFromObject(build, "hop")) |hop| getStringFieldFromObject(hop, "entrypoint") orelse "src/hop/main.ts" else "src/hop/main.ts",
         .zig => return error.ZigUsesProjectBuildFile,
         .rust => return error.RustUsesCargoManifest,
         .go => return error.GoMainProcessUsesPackage,
@@ -8472,7 +8563,7 @@ fn artifactOutputRoot(ctx: *const Context, root: std.json.Value) ![]const u8 {
 
 fn getMainProcess(root: std.json.Value) !MainProcess {
     const build = getObjectField(root, "build") orelse return .bun;
-    const configured = build.get("mainProcess") orelse return .bun;
+    const configured = build.get("mainProcess") orelse return if (build.get("hop") != null) .hop else .bun;
     if (configured != .string) return error.InvalidMainProcess;
     return std.meta.stringToEnum(MainProcess, configured.string) orelse
         error.UnsupportedMainProcess;
@@ -12938,4 +13029,19 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
     try std.testing.expectEqualStrings("flatpak", getStringField(version, "packaging").?);
     try std.testing.expect(!version.object.get("selfExtraction").?.bool);
     try std.testing.expectEqualStrings("unsupported", getStringField(version, "electrobunUpdater").?);
+}
+
+test "Hop source projects select Hop while legacy configs retain Bun" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"build":{"hop":{}}}
+    , .{});
+    try std.testing.expectEqual(MainProcess.hop, try getMainProcess(config));
+    try std.testing.expect(try hopThunderEnabled(config));
+    const ui = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"build":{"mac":{"bundleThunder":false},"linux":{"bundleThunder":false},"win":{"bundleThunder":false}}}
+    , .{});
+    try std.testing.expect(!try hopThunderEnabled(ui));
+    try std.testing.expectEqual(MainProcess.bun, try getMainProcess(ui));
 }

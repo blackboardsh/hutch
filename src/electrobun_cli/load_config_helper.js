@@ -14,7 +14,7 @@ const defaultConfig = {
   build: {
     buildFolder: "build",
     artifactFolder: "artifacts",
-    mainProcess: "bun",
+    mainProcess: loadedConfig.build?.hop ? "hop" : "bun",
     useAsar: false,
     main: {
       entrypoint: "src/bun/index.ts",
