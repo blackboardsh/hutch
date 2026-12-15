@@ -1242,6 +1242,13 @@ fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
             try writeFlatpakOutput(ctx, config, payload_path, .{});
         }
         try runHook(ctx, config, "postPackage", null);
+        if (builtin.os.tag == .macos and main_process == .hop) {
+            // The launcher's standalone linker signature cannot seal the app's
+            // Info.plist or resources. Seal the final dev bundle after hooks.
+            const bundle = try appBundlePaths(ctx, config);
+            try runReleaseCommand(ctx, &.{ "/usr/bin/codesign", "--force", "--sign", "-", bundle.bundle_root }, ctx.project_root, null);
+            try runReleaseCommand(ctx, &.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", bundle.bundle_root }, ctx.project_root, null);
+        }
         ctx.writeStdout("electrobun build complete: {s}\n", .{build_root});
         return;
     }
