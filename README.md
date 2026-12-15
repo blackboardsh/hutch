@@ -363,6 +363,13 @@ For development against an unpublished local core, set
 version/target `native-devkit.json`. Local syncs always refresh the facade so SDK
 edits are visible immediately.
 
+Rust builds keep Cargo's compiled dependencies in `.hutch/cache/rust`, outside
+the app output directory that packaging recreates on each build. Unchanged
+dependencies survive rebuilds and deletion of `build/`; Cargo still rebuilds
+changed sources and separates target/profile outputs. Hutch owns
+`CARGO_TARGET_DIR` for these builds. To force a cold Rust build, remove
+`.hutch/cache/rust` while no build is running.
+
 Zig, Bun, and pinned Cottontail applications can build for either architecture
 on the host operating system:
 

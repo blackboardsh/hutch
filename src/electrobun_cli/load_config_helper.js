@@ -50,6 +50,7 @@ const defaultConfig = {
       icons: "icon.iconset",
     },
     win: {
+      codesign: false,
       bundleCEF: false,
       bundleWGPU: false,
     },
