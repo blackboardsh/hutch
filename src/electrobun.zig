@@ -6424,7 +6424,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     }
     try copyBundledPreloadScripts(ctx, bundle, platform_paths);
 
-    if ((main_process == .hop or bundleUsesWgpu(config.root)) and pathExists(ctx.io, platform_paths.wgpu_lib)) {
+    if ((main_process != .hop and bundleUsesWgpu(config.root)) and pathExists(ctx.io, platform_paths.wgpu_lib)) {
         try copyPath(ctx, platform_paths.wgpu_lib, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.wgpu_lib) }));
         for (platform_paths.wgpu_auxiliary_libraries) |library| {
             // The Zig Hop host already links the UI engine.
