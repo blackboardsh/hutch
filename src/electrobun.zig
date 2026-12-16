@@ -24,6 +24,7 @@ const run_hook_template = @embedFile("electrobun_cli/run_hook_helper.js");
 const build_helper_template = @embedFile("electrobun_cli/build_helper.js");
 
 const MainProcess = enum {
+    spark,
     hop,
     bun,
     cottontail,
@@ -386,7 +387,7 @@ fn printHelp(writer: anytype) !void {
         \\  hutch electrobun dev [--env=dev|canary|stable] [--watch] [--inspect[=address]|--inspect-wait[=address]|--inspect-brk[=address]]
         \\
         \\Notes:
-        \\  - --arch selects a same-OS target; cross-architecture app builds support Hop, Zig, Bun, and pinned Cottontail main processes.
+        \\  - --arch selects a same-OS target; cross-architecture app builds support Spark, Zig, Bun, and pinned Cottontail main processes.
         \\  - Build tools always run on the host; config and hooks receive ELECTROBUN_ARCH and ELECTROBUN_HOST_ARCH.
         \\  - update rewrites the nearest parent hutch.config.ts to the latest stable exact version, then runs sync.
         \\  - upload discovers release artifacts and stages them in Electrobun Managed Deploys; deploy is an alias.
@@ -444,8 +445,8 @@ fn parseBuildTarget(args: []const [:0]const u8) !ElectrobunTarget {
 fn validateBuildTarget(ctx: *const Context, root: std.json.Value) !void {
     if (ctx.target.isNative()) return;
     const main_process = try getMainProcess(root);
-    if (main_process != .zig and main_process != .bun and main_process != .cottontail and main_process != .hop) {
-        ctx.writeStderr("hutch electrobun: cross-architecture builds currently support Hop, Zig, Bun, and pinned Cottontail main processes; other main processes need target toolchain support\n", .{});
+    if (main_process != .zig and main_process != .bun and main_process != .cottontail and main_process != .spark and main_process != .hop) {
+        ctx.writeStderr("hutch electrobun: cross-architecture builds currently support Spark, Zig, Bun, and pinned Cottontail main processes; other main processes need target toolchain support\n", .{});
         return error.UnsupportedCrossArchitectureMainProcess;
     }
     if (flatpakEnabled(root)) {
@@ -777,7 +778,7 @@ fn loadConfig(ctx: *const Context, build_env: BuildEnvironment) !CommandContext 
     };
     _ = getMainProcess(parsed) catch |err| {
         ctx.writeStderr(
-            "hutch electrobun: build.mainProcess must be bun, cottontail, hop, zig, rust, go, or odin\n",
+            "hutch electrobun: build.mainProcess must be bun, cottontail, spark, zig, rust, go, or odin\n",
             .{},
         );
         return err;
@@ -931,7 +932,7 @@ fn prepareProject(ctx: *const Context, config: CommandContext) !void {
         )) |object| try appendManagedObjectIfDistinct(ctx.allocator, &objects, object),
     }
     switch (main_process) {
-        .hop => {},
+        .spark, .hop => {},
         .zig => try appendManagedToolchain(ctx, &objects, .zig, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .zig)),
         .rust => try appendManagedToolchain(ctx, &objects, .rust, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .rust)),
         .go => {
@@ -1239,7 +1240,7 @@ fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
 
     const main_process = try getMainProcess(config.root);
     switch (main_process) {
-        .bun, .cottontail, .hop, .zig, .rust, .go, .odin => try buildBundledElectrobunApp(ctx, config),
+        .bun, .cottontail, .spark, .hop, .zig, .rust, .go, .odin => try buildBundledElectrobunApp(ctx, config),
     }
 
     if (config.build_env == .dev) {
@@ -1250,7 +1251,7 @@ fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
             try writeFlatpakOutput(ctx, config, payload_path, .{});
         }
         try runHook(ctx, config, "postPackage", null);
-        if (builtin.os.tag == .macos and main_process == .hop) {
+        if (builtin.os.tag == .macos and (main_process == .spark or main_process == .hop)) {
             // The launcher's standalone linker signature cannot seal the app's
             // Info.plist or resources. Seal the final dev bundle after hooks.
             const bundle = try appBundlePaths(ctx, config);
@@ -2678,7 +2679,7 @@ fn installBundleAssets(
             const platform = platformBuildObject(config.root) orelse return;
             if (getStringFieldFromObject(platform, "icons")) |icons| {
                 var source = try absoluteProjectPath(ctx, icons);
-                if (std.mem.eql(u8, icons, "icon.iconset") and !pathExists(ctx.io, source) and try getMainProcess(config.root) == .hop)
+                if (std.mem.eql(u8, icons, "icon.iconset") and !pathExists(ctx.io, source) and (try getMainProcess(config.root) == .spark or try getMainProcess(config.root) == .hop))
                     source = try hopIconSet(ctx, bundle);
                 if (!pathExists(ctx.io, source)) {
                     ctx.writeStderr("hutch electrobun: macOS icon source not found: {s}\n", .{source});
@@ -4396,7 +4397,7 @@ fn runBuiltApp(
 ) !void {
     const main_process = try getMainProcess(config.root);
     switch (main_process) {
-        .bun, .cottontail, .hop, .zig, .rust, .go, .odin => {
+        .bun, .cottontail, .spark, .hop, .zig, .rust, .go, .odin => {
             var running = try spawnBuiltAppWithReadLease(ctx, config, inspector);
             try waitForBuiltApp(ctx, &running);
         },
@@ -6389,7 +6390,7 @@ fn compileHop(ctx: *const Context, devkit: []const u8, source: []const u8) ![]co
     if (!std.mem.endsWith(u8, source, ".ts")) return error.InvalidHopEntrypoint;
     const compiler = try std.fs.path.join(ctx.allocator, &.{ devkit, "hop-compiler.mjs" });
     if (!pathExists(ctx.io, compiler)) {
-        ctx.writeStderr("hutch electrobun: devkit has no Hop compiler at {s}\n", .{compiler});
+        ctx.writeStderr("hutch electrobun: devkit has no Spark compiler at {s}\n", .{compiler});
         return error.MissingHopCompiler;
     }
     const output = try std.fs.path.join(ctx.allocator, &.{ try ensureCliTempDir(ctx), "main.wasm" });
@@ -6434,19 +6435,20 @@ fn packageHop(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, b
     const thunder = try hopThunderEnabled(root);
     const runner = try std.fs.path.join(ctx.allocator, &.{ devkit, if (thunder) executableFileName("hop") else executableFileName("hop-ui") });
     if (!pathExists(ctx.io, runner)) {
-        ctx.writeStderr("hutch electrobun: target devkit has no Hop runner at {s}\n", .{runner});
+        ctx.writeStderr("hutch electrobun: target devkit has no Spark runner at {s}\n", .{runner});
         return error.MissingHopRunner;
     }
-    const source = try resolveMainEntrypoint(ctx, root, .hop);
+    const process = try getMainProcess(root);
+    const source = try resolveMainEntrypoint(ctx, root, process);
     const module = try compileHop(ctx, devkit, source);
     const wasm = try std.Io.Dir.cwd().readFileAlloc(ctx.io, module, ctx.allocator, .limited(16 << 20));
     if (!std.mem.startsWith(u8, wasm, "\x00asm\x01\x00\x00\x00")) return error.InvalidHopModule;
-    try copyPath(ctx, runner, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, executableFileName("hop") }));
+    try copyPath(ctx, runner, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, if (process == .spark) executableFileName("spark") else executableFileName("hop") }));
     const output = try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "main.wasm" });
     try ensureOutputTargetWithin(ctx, bundle.resources_dir, output);
     try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = output, .data = wasm });
     const build = getObjectField(root, "build") orelse return error.InvalidConfig;
-    const view = if (getObjectFieldFromObject(build, "hop")) |hop| getStringFieldFromObject(hop, "view") else null;
+    const view = if (getObjectFieldFromObject(build, mainProcessName(process))) |hop| getStringFieldFromObject(hop, "view") else null;
     for ([_][]const u8{ "view.html", "style.css", if (builtin.os.tag == .windows) "icon.ico" else "icon.png" }) |file| {
         const is_view = std.mem.eql(u8, file, "view.html");
         const input = if (is_view and view != null) try absoluteProjectPath(ctx, view.?) else try std.fs.path.join(ctx.allocator, &.{ dirnameOrSelf(source), file });
@@ -6517,7 +6519,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     }
     try copyBundledPreloadScripts(ctx, bundle, platform_paths);
 
-    if (main_process != .hop and bundleUsesWgpu(config.root) and pathExists(ctx.io, platform_paths.wgpu_lib)) {
+    if (main_process != .spark and main_process != .hop and bundleUsesWgpu(config.root) and pathExists(ctx.io, platform_paths.wgpu_lib)) {
         try copyPath(ctx, platform_paths.wgpu_lib, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.wgpu_lib) }));
         for (platform_paths.wgpu_auxiliary_libraries) |library| {
             try copyPath(ctx, library, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(library) }));
@@ -6538,7 +6540,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
             const main_output = try std.fs.path.join(ctx.allocator, &.{ bun_dir, "index.js" });
             try buildMainEntrypoint(ctx, config.root, platform_paths, .bun, main_source, main_output);
         },
-        .hop => try packageHop(ctx, config.root, platform_paths, bundle),
+        .spark, .hop => try packageHop(ctx, config.root, platform_paths, bundle),
         .zig => {
             const main_binary = try buildZigMainExecutable(ctx, config, platform_paths, bundle);
             try copyPath(ctx, main_binary, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, executableFileName("main") }));
@@ -7188,7 +7190,7 @@ fn spawnBuiltApp(
     inspector: ?MainProcessInspector,
 ) !std.process.Child {
     return switch (try getMainProcess(config.root)) {
-        .bun, .cottontail, .hop, .zig, .rust, .go, .odin => |main_process| blk: {
+        .bun, .cottontail, .spark, .hop, .zig, .rust, .go, .odin => |main_process| blk: {
             const bundle = try appBundlePaths(ctx, config);
             const launcher_path = try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() });
             if (!pathExists(ctx.io, launcher_path)) return error.BuiltMainNotFound;
@@ -7299,7 +7301,7 @@ fn buildMainEntrypoint(
     const options = switch (main_process) {
         .cottontail => getObjectFieldFromObject(build, "cottontail") orelse getObjectFieldFromObject(build, "main") orelse getObjectFieldFromObject(build, "bun"),
         .bun => getObjectFieldFromObject(build, "bun") orelse std.json.ObjectMap.empty,
-        .hop, .zig, .rust, .go, .odin => null,
+        .spark, .hop, .zig, .rust, .go, .odin => null,
     } orelse return error.InvalidConfig;
 
     const entry_path = source_path;
@@ -8206,6 +8208,7 @@ fn resolveMainEntrypoint(ctx: *const Context, root: std.json.Value, main_process
             }
             break :blk "src/bun/index.ts";
         },
+        .spark => if (getObjectFieldFromObject(build, "spark")) |spark| getStringFieldFromObject(spark, "entrypoint") orelse "main.ts" else "main.ts",
         .hop => if (getObjectFieldFromObject(build, "hop")) |hop| getStringFieldFromObject(hop, "entrypoint") orelse "src/hop/main.ts" else "src/hop/main.ts",
         .zig => return error.ZigUsesProjectBuildFile,
         .rust => return error.RustUsesCargoManifest,
@@ -8563,7 +8566,7 @@ fn artifactOutputRoot(ctx: *const Context, root: std.json.Value) ![]const u8 {
 
 fn getMainProcess(root: std.json.Value) !MainProcess {
     const build = getObjectField(root, "build") orelse return .bun;
-    const configured = build.get("mainProcess") orelse return if (build.get("hop") != null) .hop else .bun;
+    const configured = build.get("mainProcess") orelse return if (build.get("spark") != null) .spark else if (build.get("hop") != null) .hop else .bun;
     if (configured != .string) return error.InvalidMainProcess;
     return std.meta.stringToEnum(MainProcess, configured.string) orelse
         error.UnsupportedMainProcess;
@@ -8580,6 +8583,7 @@ fn mainProcessName(main_process: MainProcess) []const u8 {
     return switch (main_process) {
         .bun => "bun",
         .cottontail => "cottontail",
+        .spark => "spark",
         .hop => "hop",
         .zig => "zig",
         .rust => "rust",
@@ -9048,6 +9052,7 @@ fn windowsMainProcessExecutableName(main_process: MainProcess) []const u8 {
     return switch (main_process) {
         .bun => "bun.exe",
         .cottontail => "cottontail.exe",
+        .spark => "spark.exe",
         .hop => "hop.exe",
         .zig, .rust, .go, .odin => "main.exe",
     };
@@ -10095,6 +10100,7 @@ fn cefHelperBaseName(main_process: MainProcess) []const u8 {
     return switch (main_process) {
         .bun => "bun",
         .cottontail => "cottontail",
+        .spark => "spark",
         .hop => "hop",
         .zig => "main",
         .rust, .go, .odin => "main",
@@ -10905,7 +10911,7 @@ test "Electrobun accepts every supported main process and defaults to Bun" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    inline for (.{ "bun", "cottontail", "hop", "zig", "rust", "go", "odin" }) |name| {
+    inline for (.{ "bun", "cottontail", "spark", "hop", "zig", "rust", "go", "odin" }) |name| {
         const source = try std.fmt.allocPrint(
             arena.allocator(),
             \\{{"build":{{"mainProcess":"{s}"}}}}
