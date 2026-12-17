@@ -18,8 +18,8 @@ test("omitted runtime resolves to Bun and retains custom Bun settings", () => {
   assert.equal(load({ build: {bun: {entrypoint:"bun.ts"}, cottontail: {entrypoint:"experimental.ts"}} }).build.bun.entrypoint, "bun.ts");
   assert.equal(load({ build: { bun: { entrypoint: "src/custom.ts", minify: true } } }).build.bun.entrypoint, "src/custom.ts");
 });
-test("explicit experimental Cottontail and native backends remain selectable", () => {
-  for (const mainProcess of ["bun", "cottontail", "zig", "rust", "go", "odin"]) {
+test("explicit main processes remain selectable", () => {
+  for (const mainProcess of ["bun", "cottontail", "spark", "zig", "rust", "go", "odin"]) {
     assert.equal(load({ build: { mainProcess } }).build.mainProcess, mainProcess);
   }
 });
