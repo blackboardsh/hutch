@@ -6520,9 +6520,21 @@ fn packageHop(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, b
     try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = output, .data = wasm });
     const build = getObjectField(root, "build") orelse return error.InvalidConfig;
     const view = if (getObjectFieldFromObject(build, mainProcessName(process))) |hop| getStringFieldFromObject(hop, "view") else null;
+    try copySparkResources(ctx, source, view, thunder, bundle.resources_dir);
+}
+
+fn copySparkResources(ctx: *const Context, source: []const u8, view: ?[]const u8, thunder: bool, resources_dir: []const u8) !void {
     for ([_][]const u8{ "view.html", "style.css", if (builtin.os.tag == .windows) "icon.ico" else "icon.png" }) |file| {
         const is_view = std.mem.eql(u8, file, "view.html");
         const input = if (is_view and view != null) try absoluteProjectPath(ctx, view.?) else try std.fs.path.join(ctx.allocator, &.{ dirnameOrSelf(source), file });
+        // A webview-only or tray-only main process has no GPU UI document.
+        // Keep explicit view paths mandatory so a typo still fails at build time.
+        if (!(is_view and view != null)) {
+            _ = std.Io.Dir.cwd().statFile(ctx.io, input, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+        }
         if (is_view and !thunder) {
             const html = try std.Io.Dir.cwd().readFileAlloc(ctx.io, input, ctx.allocator, .limited(16 << 20));
             if (hasHopScene(html)) {
@@ -6530,7 +6542,7 @@ fn packageHop(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, b
                 return error.HopRequiresThunder;
             }
         }
-        try copyPath(ctx, input, try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, file }));
+        try copyPath(ctx, input, try std.fs.path.join(ctx.allocator, &.{ resources_dir, file }));
     }
 }
 
@@ -13121,4 +13133,25 @@ test "Hop source projects select Hop while legacy configs retain Bun" {
     , .{});
     try std.testing.expect(!try hopThunderEnabled(ui));
     try std.testing.expectEqual(MainProcess.bun, try getMainProcess(ui));
+}
+
+test "Spark webview-only projects omit implicit GPU UI inputs but honor configured views" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &env, .self_exe_path = "", .project_root = root };
+    const source = try std.fs.path.join(allocator, &.{ root, "main.ts" });
+    const dest = try std.fs.path.join(allocator, &.{ root, "Resources" });
+    try copySparkResources(&ctx, source, null, false, dest);
+    try copySparkResources(&ctx, source, null, true, dest);
+    try std.testing.expectError(error.FileNotFound, copySparkResources(&ctx, source, "missing.html", false, dest));
+    try tmp.dir.writeFile(io, .{ .sub_path = "layout.html", .data = "<main/>" });
+    try copySparkResources(&ctx, source, "layout.html", false, dest);
+    try std.testing.expect(pathExists(io, try std.fs.path.join(allocator, &.{ dest, "view.html" })));
 }
