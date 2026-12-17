@@ -298,8 +298,10 @@ stable builds reject either local mode; unset these variables before release.
 
 ## Electrobun Projects
 
-Run `hutch electrobun init` to choose a release template interactively, then
-accept or replace its suggested project name. The chosen name controls the
+Run `hutch electrobun init` to choose a main process, then a template for
+that process. Use the arrow keys and Enter to choose, Esc to go back, or
+Ctrl+C to cancel. Pass `--template=<id>` to skip both menus. Accept or
+replace the suggested project name. The chosen name controls the
 created directory and the printed next steps. After preparing the project,
 init runs its `install` task from `hutch.config.ts` when one is configured.
 Pass `--skip-install` to leave that step to another orchestrator. Init requires

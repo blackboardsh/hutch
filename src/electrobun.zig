@@ -4470,6 +4470,86 @@ fn waitForBuiltApp(ctx: *const Context, running: *RunningBuiltApp) !void {
     if (termExitCode(term) != 0) return error.RunFailed;
 }
 
+fn processLabel(id: []const u8) []const u8 {
+    inline for (.{ "Spark", "Bun", "Zig", "Rust", "Go", "Odin", "Cottontail" }) |label| {
+        if (std.ascii.eqlIgnoreCase(id, label)) return label;
+    }
+    return id;
+}
+
+fn templateGroups(templates: []const electrobun_templates.Template, items: []terminal_ui.Item) []terminal_ui.Item {
+    var count: usize = 0;
+    for (templates) |template| {
+        const id = template.main_process;
+        for (items[0..count]) |item| {
+            if (std.mem.eql(u8, item.label, id)) break;
+        } else {
+            items[count] = .{ .label = id };
+            if (std.mem.eql(u8, id, "spark")) std.mem.swap(terminal_ui.Item, &items[0], &items[count]);
+            count += 1;
+        }
+    }
+    return items[0..count];
+}
+
+fn templateChoices(templates: []const electrobun_templates.Template, id: []const u8, items: []terminal_ui.Item, indices: []usize) usize {
+    var count: usize = 0;
+    for (templates, 0..) |template, index| {
+        if (!std.mem.eql(u8, template.main_process, id)) continue;
+        const suffix = " · Spark";
+        const name = template.name;
+        items[count] = .{ .label = if (std.mem.endsWith(u8, name, suffix)) name[0 .. name.len - suffix.len] else name };
+        indices[count] = index;
+        count += 1;
+    }
+    return count;
+}
+
+fn pickTemplate(ctx: *const Context, catalog: electrobun_templates.Catalog) !terminal_ui.SelectResult {
+    const templates = catalog.templates;
+    const groups = templateGroups(templates, try ctx.allocator.alloc(terminal_ui.Item, templates.len));
+    const processes = try ctx.allocator.alloc(terminal_ui.Item, groups.len);
+    for (groups, processes) |group, *item| {
+        const id = group.label;
+        item.* = .{ .label = processLabel(id), .detail = if (std.mem.eql(u8, id, "spark")) "AssemblyScript" else if (std.mem.eql(u8, id, "bun")) "TypeScript" else "" };
+    }
+    const choices = try ctx.allocator.alloc(terminal_ui.Item, templates.len);
+    const indices = try ctx.allocator.alloc(usize, templates.len);
+    const title = try std.fmt.allocPrint(ctx.allocator, "Choose a main process ({s})", .{catalog.channel.name()});
+    while (true) {
+        const group = switch (try terminal_ui.select(ctx.init, processes, title)) {
+            .selected => |index| index,
+            else => |result| return result,
+        };
+        const count = templateChoices(templates, groups[group].label, choices, indices);
+        const heading = try std.fmt.allocPrint(ctx.allocator, "Choose a {s} template (Esc to go back)", .{processes[group].label});
+        defer ctx.allocator.free(heading);
+        switch (try terminal_ui.select(ctx.init, choices[0..count], heading)) {
+            .selected => |index| return .{ .selected = indices[index] },
+            .back => continue,
+            else => |result| return result,
+        }
+    }
+}
+
+test "init groups duplicate names by main process and preserves catalog indices" {
+    const templates = [_]electrobun_templates.Template{
+        .{ .id = "basic", .name = "Basic", .main_process = "bun", .description = "", .archive = undefined },
+        .{ .id = "spark-basic", .name = "Basic · Spark", .main_process = "spark", .description = "", .archive = undefined },
+        .{ .id = "other", .name = "Other", .main_process = "bun", .description = "", .archive = undefined },
+    };
+    var items: [templates.len]terminal_ui.Item = undefined;
+    var indices: [templates.len]usize = undefined;
+    const groups = templateGroups(&templates, &items);
+    try std.testing.expectEqual(2, groups.len);
+    try std.testing.expectEqualStrings("spark", groups[0].label);
+    try std.testing.expectEqual(1, templateChoices(&templates, "spark", &items, &indices));
+    try std.testing.expectEqualStrings("Basic", items[0].label);
+    try std.testing.expectEqual(1, indices[0]);
+    try std.testing.expectEqual(2, templateChoices(&templates, "bun", &items, &indices));
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, indices[0..2]);
+}
+
 fn runInit(ctx: *const Context, args: []const [:0]const u8) !u8 {
     var template_name: ?[]const u8 = null;
     var project_name: ?[]const u8 = null;
@@ -4568,18 +4648,9 @@ fn runInit(ctx: *const Context, args: []const [:0]const u8) !u8 {
     }
 
     if (template_name == null) {
-        const items = try ctx.allocator.alloc(terminal_ui.Item, catalog.templates.len);
-        for (catalog.templates, items) |template, *item| {
-            item.* = .{ .label = template.name, .detail = template.main_process };
-        }
-        const title = try std.fmt.allocPrint(
-            ctx.allocator,
-            "Choose an Electrobun {s} template",
-            .{channel.name()},
-        );
-        switch (try terminal_ui.select(ctx.init, items, title)) {
+        switch (try pickTemplate(ctx, catalog)) {
             .selected => |index| template_name = catalog.templates[index].id,
-            .cancelled => return 0,
+            .back, .cancelled => return 0,
             .unavailable => {
                 ctx.writeStdout("Electrobun {s} templates ({s}):\n", .{ catalog.version, channel.name() });
                 for (catalog.templates) |template| {

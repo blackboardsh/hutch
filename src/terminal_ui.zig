@@ -9,6 +9,7 @@ pub const Item = struct {
 
 pub const SelectResult = union(enum) {
     selected: usize,
+    back,
     cancelled,
     unavailable,
 };
@@ -27,6 +28,7 @@ const Key = enum {
     page_up,
     page_down,
     enter,
+    back,
     cancel,
     other,
 };
@@ -46,6 +48,7 @@ const SelectionState = struct {
             .page_up => state.cursor -|= @min(page_size, state.cursor),
             .page_down => state.cursor = @min(item_count - 1, state.cursor +| page_size),
             .enter => return .{ .selected = state.cursor },
+            .back => return .back,
             .cancel => return .cancelled,
             .other => return null,
         }
@@ -117,6 +120,7 @@ pub fn select(
         cursor_hidden = false;
         switch (result) {
             .selected => |index| try output.print("Selected {s}\n", .{items[index].label}),
+            .back => {},
             .cancelled => try output.writeAll("Cancelled\n"),
             .unavailable => unreachable,
         }
@@ -253,7 +257,7 @@ const PosixTerminal = if (builtin.os.tag == .windows) struct {} else struct {
     }
 
     fn readEscapeSequence() !Key {
-        const prefix = (try readByte(40)) orelse return .cancel;
+        const prefix = (try readByte(40)) orelse return .back;
         if (prefix != '[' and prefix != 'O') return .cancel;
 
         var sequence: [6]u8 = undefined;
@@ -263,6 +267,7 @@ const PosixTerminal = if (builtin.os.tag == .windows) struct {} else struct {
             sequence[length] = byte;
             length += 1;
             switch (byte) {
+                'D' => return .back,
                 'A' => return .up,
                 'B' => return .down,
                 'H' => return .home,
@@ -403,7 +408,7 @@ const WindowsTerminal = if (builtin.os.tag != .windows) struct {} else struct {
                 0x26 => .up,
                 0x28 => .down,
                 0x0d => .enter,
-                0x1b => .cancel,
+                0x1b, 0x25 => .back,
                 else => switch (record.event.key.character.unicode) {
                     3, 4 => .cancel,
                     'j', 'J' => .down,
