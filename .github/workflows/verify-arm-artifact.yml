@@ -1,0 +1,45 @@
+name: Verify ARM64 release hashes
+on:
+  push:
+    branches: [audit/verify-arm64-3126969]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 31269694749d87ad0b8ba9d608f874088d214c83
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24.22.1'
+          architecture: arm64
+          package-manager-cache: false
+      - name: Rebuild without caches or running Hutch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*' -Directory | Select-Object -ExpandProperty Name
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Lib' -Directory | Select-Object -ExpandProperty Name
+          curl.exe --fail --location --silent --show-error https://ziglang.org/download/0.17.0/zig-aarch64-windows-0.17.0.zip -o zig.zip
+          if ((Get-FileHash zig.zip).Hash -ne '0a59d91fa1cb40cf068e9b0954434ce973500c7a2ea749f1e01af62cdab52d26') { throw 'Compiler archive mismatch' }
+          New-Item -Type Directory -Force vendors/zig | Out-Null
+          tar.exe -xf zig.zip --strip-components=1 -C vendors/zig
+          if ($LASTEXITCODE) { throw 'Unpack failed' }
+          Set-Content vendors/zig/.zig-version '0.17.0' -Encoding ascii
+          Set-Content vendors/zig/.zig-platform 'windows-aarch64' -Encoding ascii
+          node scripts/patch-zig-hostname-connect.js
+          if ($LASTEXITCODE) { throw 'Patch failed' }
+          node scripts/patch-zig-tls.js
+          if ($LASTEXITCODE) { throw 'Patch failed' }
+          & .\vendors\zig\zig.exe build -Doptimize=ReleaseSmall -Dtarget=aarch64-windows-msvc -Dcpu=baseline
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          $launcher = (Get-FileHash zig-out/bin/hutch.exe).Hash
+          $engine = (Get-FileHash zig-out/bin/hutch-engine.exe).Hash
+          Write-Host "Launcher SHA256 $launcher"
+          Write-Host "Engine SHA256 $engine"
+          if ($launcher -ne '631b50dff94e6821224679c8181cb90532d01d997c31a537ab841617d60fb445') { throw 'Launcher mismatch' }
+          if ($engine -ne '32cfee42aef9f3f800d38900b74488402983ecab25451519aa3215bca695792a') { throw 'Engine mismatch' }
