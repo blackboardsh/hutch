@@ -71,7 +71,13 @@ vendor_zig() {
     rm -f "$archive_path"
     rm -rf "$extract_dir"
     curl -fL "$url" -o "$archive_path"
-    unzip -q "$archive_path" -d "$extract_dir"
+    # Git for Windows can omit unzip. Windows ships bsdtar with ZIP support.
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q "$archive_path" -d "$extract_dir"
+    else
+      mkdir -p "$extract_dir"
+      "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$archive_path" -C "$extract_dir"
+    fi
     cp -R "$extract_dir/$folder/." "$zig_dir/"
     rm -f "$archive_path"
     rm -rf "$extract_dir"
