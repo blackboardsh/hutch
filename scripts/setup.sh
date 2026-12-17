@@ -52,25 +52,36 @@ vendor_zig() {
   local platform_stamp="$zig_dir/.zig-platform"
   local platform="$os-$arch"
 
-  if [[ -x "$zig_bin" && -f "$stamp" && "$(tr -d '[:space:]' < "$stamp")" == "$ZIG_VERSION" && -f "$platform_stamp" && "$(tr -d '[:space:]' < "$platform_stamp")" == "$platform" ]]; then
+  if [[ "${GITHUB_ACTIONS:-}" != true && -x "$zig_bin" && -f "$stamp" && "$(tr -d '[:space:]' < "$stamp")" == "$ZIG_VERSION" && -f "$platform_stamp" && "$(tr -d '[:space:]' < "$platform_stamp")" == "$platform" ]]; then
     echo "OK Zig $ZIG_VERSION already vendored"
     return
   fi
 
   local folder url
   folder="zig-${arch}-${os}-${ZIG_VERSION}"
+  local filename="$folder.tar.xz"
+  if [[ "$os" == "windows" ]]; then filename="$folder.zip"; fi
+  local downloads="$HUTCH_ROOT/vendors/zig-archives"
+  local archive_path="$downloads/$filename"
+  url="https://ziglang.org/download/${ZIG_VERSION}/$filename"
+  mkdir -p "$downloads"
+  # CI only caches archives. Verify both cache hits and downloads before
+  # unpacking or running any compiler code, then apply the reviewed patches.
+  if [[ ! -f "$archive_path" ]]; then
+    curl -fsSL "$url" -o "$archive_path.part"
+    mv -f "$archive_path.part" "$archive_path"
+  fi
+  if ! node "$SCRIPT_DIR/verify-zig-archive.mjs" "$archive_path"; then
+    rm -f "$archive_path"
+    return 1
+  fi
   echo "Vendoring Zig $ZIG_VERSION..."
   rm -rf "$zig_dir"
   mkdir -p "$zig_dir"
 
   if [[ "$os" == "windows" ]]; then
-    local archive_path="$HUTCH_ROOT/vendors/zig.zip"
     local extract_dir="$HUTCH_ROOT/vendors/zig-temp"
-    url="https://ziglang.org/download/${ZIG_VERSION}/${folder}.zip"
-
-    rm -f "$archive_path"
     rm -rf "$extract_dir"
-    curl -fL "$url" -o "$archive_path"
     # Git for Windows can omit unzip. Windows ships bsdtar with ZIP support.
     if command -v unzip >/dev/null 2>&1; then
       unzip -q "$archive_path" -d "$extract_dir"
@@ -79,11 +90,9 @@ vendor_zig() {
       "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$archive_path" -C "$extract_dir"
     fi
     cp -R "$extract_dir/$folder/." "$zig_dir/"
-    rm -f "$archive_path"
     rm -rf "$extract_dir"
   else
-    url="https://ziglang.org/download/${ZIG_VERSION}/${folder}.tar.xz"
-    curl -fL "$url" | tar -xJ --strip-components=1 -C "$zig_dir" \
+    tar -xJf "$archive_path" --strip-components=1 -C "$zig_dir" \
       "$folder/zig" \
       "$folder/lib" \
       "$folder/doc"

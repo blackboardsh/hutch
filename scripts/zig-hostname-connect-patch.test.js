@@ -99,8 +99,8 @@ test("setup always verifies the patch after vendoring", async () => {
   assert.match(setup, /vendor_zig\s+node "\$SCRIPT_DIR\/patch-zig-hostname-connect\.js"/);
 });
 
-test("release workflow Zig cache key includes every patch input", async () => {
-  const hashFiles = /hashFiles\('scripts\/setup\.sh', 'scripts\/patch-zig-hostname-connect\.js', 'patches\/zig-0\.17\.0-hostname-connect\.patch', 'scripts\/patch-zig-tls\.js', 'src\/zig_tls_patch\.json'\)/g;
+test("release workflow caches only unmodified compiler archives", async () => {
   const releaseWorkflow = await readFile(path.join(hutchRoot, ".github", "workflows", "release.yml"), "utf8");
-  assert.equal(releaseWorkflow.match(hashFiles)?.length, 1);
+  assert.match(releaseWorkflow, /path: vendors\/zig-archives\s+key: .*hashFiles\('scripts\/zig-archives\.json'\)/);
+  assert.doesNotMatch(releaseWorkflow, /path: vendors\/zig\s/);
 });

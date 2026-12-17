@@ -36,3 +36,28 @@ test("vendored compiler cache distinguishes same-version host architectures", ()
   assert.match(setup, /"\$platform_stamp"\).*== "\$platform"/);
   assert.match(setup, /printf '%s\\n' "\$platform" > "\$platform_stamp"/);
 });
+
+test("Zig bootstrap rejects an unpinned version and a damaged archive", async t => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = mkdtempSync(join(tmpdir(), "hutch-zig-verify-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const verifier = fileURLToPath(new URL("./verify-zig-archive.mjs", import.meta.url));
+  const version = setup.match(/^ZIG_VERSION="([^"]+)"/m)[1];
+  const pins = JSON.parse(readFileSync(new URL("./zig-archives.json", import.meta.url)));
+  for (const arch of ["aarch64", "x86_64"]) {
+    for (const target of ["windows", "linux", "macos"]) {
+      const name = `zig-${arch}-${target}-${version}.${target === "windows" ? "zip" : "tar.xz"}`;
+      assert.match(pins[name], /^[0-9a-f]{64}$/);
+    }
+  }
+  for (const [name, error] of [["unknown.zip", /No pinned Zig archive/], [Object.keys(pins)[0], /digest mismatch/]]) {
+    const file = join(dir, name);
+    writeFileSync(file, "damaged");
+    const result = spawnSync(process.execPath, [verifier, file], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, error);
+  }
+});
