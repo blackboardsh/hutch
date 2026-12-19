@@ -329,7 +329,7 @@ pub fn run(
 
     if (std.mem.eql(u8, command, "build")) {
         if (try mobileTarget(args[1..])) |target| {
-            try runMobileBuild(&ctx, target, try parseBuildEnvironment(args[1..]));
+            try runMobileBuild(&ctx, target, args[1..]);
             return 0;
         }
         const config = try loadConfigForPreparedOperation(&ctx, try parseBuildEnvironment(args[1..]));
@@ -385,7 +385,7 @@ fn printHelp(writer: anytype) !void {
         \\  hutch electrobun sync [--env=dev|canary|stable] [--arch=arm64|x64]
         \\  hutch electrobun prepare [--env=dev|canary|stable] [--arch=arm64|x64]
         \\  hutch electrobun build [--env=dev|canary|stable] [--arch=arm64|x64]
-        \\  hutch electrobun build --target=android|ios (experimental Spark development build)
+        \\  hutch electrobun build --target=android|ios [--device|--run] [--env=dev|stable] [--upload-testflight]
         \\  hutch electrobun upload [--release=<id>] [--app=<id>] [--artifacts=<dir>] [--dry-run]
         \\  hutch electrobun publish --release=<channel-version> [--audience=prerelease|public] [--app=<id>] [--dry-run]
         \\  hutch electrobun run [--env=dev|canary|stable] [--inspect[=address]|--inspect-wait[=address]|--inspect-brk[=address]]
@@ -1228,7 +1228,14 @@ fn mobileTarget(args: []const [:0]const u8) !?[]const u8 {
         if (!std.mem.eql(u8, target, "ios") and !std.mem.eql(u8, target, "android")) return error.InvalidMobileTarget;
         selected = target;
     }
+    const device = hasFlag(args, "--device");
+    const upload = hasFlag(args, "--upload-testflight");
+    const launch = hasFlag(args, "--run");
+    if (launch and (device or upload or try parseBuildEnvironment(args) != .dev)) return error.RunRequiresIosSimulator;
+    if ((device or upload or launch) and (selected == null or !std.mem.eql(u8, selected.?, "ios"))) return error.ExpectedIosTarget;
+    if (upload and (!hasFlag(args, "--env=stable") or device)) return error.TestFlightRequiresStableIos;
     if (selected != null) for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--device") or std.mem.eql(u8, arg, "--upload-testflight") or std.mem.eql(u8, arg, "--run")) continue;
         if (!std.mem.startsWith(u8, arg, "--target=") and !std.mem.startsWith(u8, arg, "--env=")) return error.UnsupportedMobileBuildOption;
     };
     return selected;
@@ -1238,11 +1245,17 @@ test "mobile target requires explicit selection and rejects desktop switches" {
     try std.testing.expect(try mobileTarget(&.{"--arch=x64"}) == null);
     try std.testing.expectEqualStrings("android", (try mobileTarget(&.{"--target=android"})).?);
     try std.testing.expectError(error.UnsupportedMobileBuildOption, mobileTarget(&.{ "--target=ios", "--arch=x64" }));
+    try std.testing.expectError(error.ExpectedIosTarget, mobileTarget(&.{ "--target=android", "--device" }));
+    try std.testing.expectError(error.TestFlightRequiresStableIos, mobileTarget(&.{ "--target=ios", "--upload-testflight" }));
+    try std.testing.expectEqualStrings("ios", (try mobileTarget(&.{ "--target=ios", "--env=stable", "--upload-testflight" })).?);
     try std.testing.expectError(error.InvalidMobileTarget, mobileTarget(&.{"--target=bad"}));
 }
 
-fn runMobileBuild(ctx: *const Context, target: []const u8, env: BuildEnvironment) !void {
-    if (env != .dev) return error.MobileBuildRequiresDev;
+fn runMobileBuild(ctx: *const Context, target: []const u8, args: []const [:0]const u8) !void {
+    const env = try parseBuildEnvironment(args);
+    const device = hasFlag(args, "--device");
+    const upload = hasFlag(args, "--upload-testflight");
+    if (env == .canary or (device and env != .dev) or (upload and env != .stable)) return error.InvalidMobileBuildMode;
     const sdk = ctx.environ_map.get("ELECTROBUN_MOBILE_SDK") orelse {
         ctx.writeStderr("Set ELECTROBUN_MOBILE_SDK to the Electrobun package/src/mobile directory.\n", .{});
         return error.MissingMobileSDK;
@@ -1252,19 +1265,30 @@ fn runMobileBuild(ctx: *const Context, target: []const u8, env: BuildEnvironment
     const lock = try acquireProjectBuildLock(ctx);
     defer lock.close(ctx.io);
     const config = try loadConfig(ctx, env);
-    if (try getMainProcess(config.root) != .spark) return error.MobileRequiresSpark;
+    const language = try getMainProcess(config.root);
+    if (language != .spark and language != .zig and language != .rust) return error.UnsupportedMobileMainProcess;
     try validateOutputConfiguration(ctx, config);
     const build = getObjectField(config.root, "build") orelse return error.InvalidConfig;
-    const source = try resolveMainEntrypoint(ctx, config.root, .spark);
+    const mobile = build.get("mobile") orelse std.json.Value{ .object = .empty };
+    if (mobile != .object) return error.InvalidMobileOptions;
+    const source = if (language == .spark) try resolveMainEntrypoint(ctx, config.root, .spark) else try absoluteProjectPath(ctx, getStringFieldFromObject(mobile.object, "entrypoint") orelse return error.MissingMobileEntrypoint);
+    const options = try std.json.Stringify.valueAlloc(ctx.allocator, .{
+        .language = mainProcessName(language),
+        .device = device,
+        .upload = upload,
+        .launch = hasFlag(args, "--run"),
+        .release = env == .stable,
+        .mobile = mobile,
+    }, .{});
     const view = if (getObjectFieldFromObject(build, "spark")) |spark| getStringFieldFromObject(spark, "view") else null;
     const html = if (view) |file| try absoluteProjectPath(ctx, file) else try std.fs.path.join(ctx.allocator, &.{ dirnameOrSelf(source), "view.html" });
     const folder = try safeOutputJoin(ctx, ctx.project_root, getStringFieldFromObject(build, "buildFolder") orelse "build");
-    const out = try safeOutputJoin(ctx, folder, try std.mem.concat(ctx.allocator, u8, &.{ "dev-", target }));
+    const out = try safeOutputJoin(ctx, folder, try std.mem.concat(ctx.allocator, u8, &.{ if (device) "device-" else if (env == .stable) "stable-" else "dev-", target }));
     try createOutputDirWithin(ctx, ctx.project_root, folder);
     try createOutputDirWithin(ctx, folder, out);
     const runtime = try resolveHelperRuntime(ctx);
     defer runtime.close(ctx.io);
-    try runReleaseCommand(ctx, &.{ runtime.executable, script, target, source, html, out, try getAppName(ctx, config.root), try getAppIdentifier(ctx, config), try getAppVersion(ctx, config.root) }, ctx.project_root, null);
+    try runReleaseCommand(ctx, &.{ runtime.executable, script, target, source, html, out, try getAppName(ctx, config.root), try getAppIdentifier(ctx, config), try getAppVersion(ctx, config.root), options }, ctx.project_root, null);
 }
 
 fn runBuild(ctx: *const Context, config: CommandContext) !void {
