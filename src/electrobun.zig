@@ -3486,6 +3486,27 @@ fn finishRelease(ctx: *const Context, config: CommandContext, state: ReleaseStat
     }
 }
 
+// hdiutil's automatic sizing can run out of space *inside* the image
+// while copying a large compressed app archive, even on an empty host.
+fn dmgCapacity(ctx: *const Context, staging: []const u8) ![]const u8 {
+    const mib = 1024 * 1024;
+    var dir = try std.Io.Dir.openDirAbsolute(ctx.io, staging, .{ .iterate = true });
+    defer dir.close(ctx.io);
+    var walker = try dir.walk(ctx.allocator);
+    defer walker.deinit();
+    var bytes: u64 = 0;
+    while (try walker.next(ctx.io)) |entry| {
+        // Allow block rounding and directory records. Never follow Applications.
+        bytes = try std.math.add(u64, bytes, 8192);
+        if (entry.kind == .file) {
+            const stat = try dir.statFile(ctx.io, entry.path, .{ .follow_symlinks = false });
+            bytes = try std.math.add(u64, bytes, stat.size);
+        }
+    }
+    const payload = try std.math.divCeil(u64, bytes, mib);
+    return std.fmt.allocPrint(ctx.allocator, "{d}m", .{payload + payload / 8 + 64});
+}
+
 fn createDmg(ctx: *const Context, config: CommandContext, bundle: AppBundlePaths) ![]const u8 {
     const app_file_name = try artifactAppFileName(ctx, config);
     const output_path = try std.fs.path.join(
@@ -3519,7 +3540,7 @@ fn createDmg(ctx: *const Context, config: CommandContext, bundle: AppBundlePaths
     }
     ctx.writeStdout("creating macOS disk image...\n", .{});
     var command = DmgCreationCommand{};
-    try runDmgCreation(ctx, &.{ "hdiutil", "create", "-volname", volume_name, "-srcfolder", staging, "-ov", "-format", "ULFO", creation_path }, &command);
+    try runDmgCreation(ctx, &.{ "hdiutil", "create", "-size", try dmgCapacity(ctx, staging), "-volname", volume_name, "-srcfolder", staging, "-ov", "-format", "ULFO", creation_path }, &command);
     if (!std.mem.eql(u8, creation_path, output_path)) {
         try std.Io.Dir.cwd().rename(creation_path, std.Io.Dir.cwd(), output_path, ctx.io);
     }
@@ -3662,7 +3683,10 @@ test "dmg creation signs and verifies a real image after an injected busy failur
     try environment.put("ELECTROBUN_DEVELOPER_ID", "-");
     const ctx = Context{ .init = undefined, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "hutch", .project_root = root };
     var command = DmgCreationTestCommand{ .failures = 1, .forward_success = true };
-    try runDmgCreation(&ctx, &.{ "/usr/bin/hdiutil", "create", "-volname", "Hutch DMG test", "-srcfolder", "source", "-ov", "-format", "ULFO", image }, &command);
+    try tmp.dir.symLink(io, "/Applications", "source/Applications", .{});
+    const capacity = try dmgCapacity(&ctx, try std.fs.path.join(allocator, &.{ root, "source" }));
+    try std.testing.expectEqualStrings("65m", capacity);
+    try runDmgCreation(&ctx, &.{ "/usr/bin/hdiutil", "create", "-size", capacity, "-volname", "Hutch DMG test", "-srcfolder", "source", "-ov", "-format", "ULFO", image }, &command);
     try std.testing.expect(command.attempts >= 2);
     try std.testing.expect(pathExists(io, image));
     try codesignDmg(&ctx, image);
