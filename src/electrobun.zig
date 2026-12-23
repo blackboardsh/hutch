@@ -776,13 +776,20 @@ fn loadConfig(ctx: *const Context, build_env: BuildEnvironment) !CommandContext 
         );
         return err;
     };
-    _ = getMainProcess(parsed) catch |err| {
+    const main_process = getMainProcess(parsed) catch |err| {
         ctx.writeStderr(
             "hutch electrobun: build.mainProcess must be bun, cottontail, spark, zig, rust, go, or odin\n",
             .{},
         );
         return err;
     };
+
+    if (main_process == .spark or main_process == .hop) {
+        _ = sparkOptimization(parsed, main_process) catch |err| {
+            ctx.writeStderr("hutch electrobun: build.{s}.optimize must be releaseSmall or releaseFast\n", .{mainProcessName(main_process)});
+            return err;
+        };
+    }
 
     return .{
         .raw_json = try ctx.allocator.dupe(u8, trimmed),
@@ -932,7 +939,12 @@ fn prepareProject(ctx: *const Context, config: CommandContext) !void {
         )) |object| try appendManagedObjectIfDistinct(ctx.allocator, &objects, object),
     }
     switch (main_process) {
-        .spark, .hop => {},
+        .spark, .hop => if (try sparkOptimization(config.root, main_process) == .releaseFast) {
+            // Older devkits do not have an AOT runner. Diagnose that before
+            // resolving a host toolchain that they cannot use.
+            _ = try sparkCompilerPaths(ctx, config.root, platform_paths, .releaseFast);
+            try appendManagedToolchain(ctx, &objects, .zig, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .zig));
+        },
         .zig => try appendManagedToolchain(ctx, &objects, .zig, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .zig)),
         .rust => try appendManagedToolchain(ctx, &objects, .rust, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .rust)),
         .go => {
@@ -6525,23 +6537,99 @@ test "Hop source skips commented and unrelated scene tags" {
     try std.testing.expect(hasHopScene("<gpuview/>"));
 }
 
+const SparkOptimization = enum { releaseSmall, releaseFast };
+
+fn sparkOptimization(root: std.json.Value, process: MainProcess) !SparkOptimization {
+    const build = getObjectField(root, "build") orelse return .releaseSmall;
+    const options = getObjectFieldFromObject(build, mainProcessName(process)) orelse return .releaseSmall;
+    const mode = options.get("optimize") orelse return .releaseSmall;
+    if (mode != .string) return error.InvalidSparkOptimization;
+    return std.meta.stringToEnum(SparkOptimization, mode.string) orelse error.InvalidSparkOptimization;
+}
+
+fn sparkRunner(thunder: bool, optimize: SparkOptimization) []const u8 {
+    return switch (optimize) {
+        .releaseSmall => if (thunder) executableFileName("hop") else executableFileName("hop-ui"),
+        .releaseFast => if (thunder) executableFileName("hop-fast") else executableFileName("hop-ui-fast"),
+    };
+}
+
+fn sparkGuestLibrary(os: std.Target.Os.Tag) ![]const u8 {
+    return switch (os) {
+        .macos => "spark-guest.dylib",
+        .windows => "spark-guest.dll",
+        .linux => "spark-guest.so",
+        else => error.UnsupportedElectrobunPlatform,
+    };
+}
+
+const SparkPaths = struct { runner: []const u8, aot: ?[]const u8 = null };
+
+fn sparkCompilerPaths(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, optimize: SparkOptimization) !SparkPaths {
+    const devkit = dirnameOrSelf(paths.launcher);
+    const runner = try std.fs.path.join(ctx.allocator, &.{ devkit, sparkRunner(try hopThunderEnabled(root), optimize) });
+    if (!pathExists(ctx.io, runner)) {
+        ctx.writeStderr("hutch electrobun: target devkit has no Spark {s} runner at {s}\n", .{ @tagName(optimize), runner });
+        return error.MissingHopRunner;
+    }
+    if (optimize == .releaseSmall) return .{ .runner = runner };
+    const compiler = try std.fs.path.join(ctx.allocator, &.{ devkit, "spark-aot", "compile.mjs" });
+    if (!pathExists(ctx.io, compiler)) {
+        ctx.writeStderr("hutch electrobun: releaseFast requires a Spark AOT compiler at {s}\n", .{compiler});
+        return error.MissingSparkAotCompiler;
+    }
+    return .{ .runner = runner, .aot = compiler };
+}
+
+fn compileSparkNative(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, compiler: []const u8, module: []const u8, exec_dir: []const u8) !void {
+    const target = try ctx.target.platformKey();
+    const output = try std.fs.path.join(ctx.allocator, &.{ exec_dir, try sparkGuestLibrary(builtin.os.tag) });
+    try ensureOutputTargetWithin(ctx, exec_dir, output);
+    const zig = try resolveBuildToolchain(ctx, root, paths, .zig);
+    defer zig.close(ctx.io);
+    const runtime = try resolveHelperRuntime(ctx);
+    defer runtime.close(ctx.io);
+    var env = std.process.Environ.Map.init(ctx.allocator);
+    defer env.deinit();
+    try prepareZigBuildEnvironment(ctx, &env);
+    const result = try std.process.run(ctx.allocator, ctx.io, .{
+        .argv = &.{ runtime.executable, compiler, "--wasm", module, "--target", target, "--out", output, "--zig", zig.resolution.binary },
+        .cwd = .{ .path = ctx.project_root },
+        .environ_map = &env,
+        .create_no_window = true,
+    });
+    defer ctx.allocator.free(result.stdout);
+    defer ctx.allocator.free(result.stderr);
+    if (termExitCode(result.term) != 0) {
+        ctx.writeStderr("hutch electrobun: Spark releaseFast compilation failed for {s}\n{s}{s}", .{ target, result.stdout, result.stderr });
+        return error.SparkAotCompilationFailed;
+    }
+    const stat = try std.Io.Dir.cwd().statFile(ctx.io, output, .{ .follow_symlinks = false });
+    if (stat.kind != .file or stat.size == 0) return error.InvalidSparkAotOutput;
+    // Seal the stripped library before sealing a dev app. Release signing
+    // visits this Mach-O or PE with the rest of the executable directory.
+    if (builtin.os.tag == .macos) {
+        try runReleaseCommand(ctx, &.{ "/usr/bin/codesign", "--force", "--sign", "-", output }, ctx.project_root, null);
+    }
+}
+
 fn packageHop(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, bundle: AppBundlePaths) !void {
     const devkit = dirnameOrSelf(paths.launcher);
     const thunder = try hopThunderEnabled(root);
-    const runner = try std.fs.path.join(ctx.allocator, &.{ devkit, if (thunder) executableFileName("hop") else executableFileName("hop-ui") });
-    if (!pathExists(ctx.io, runner)) {
-        ctx.writeStderr("hutch electrobun: target devkit has no Spark runner at {s}\n", .{runner});
-        return error.MissingHopRunner;
-    }
     const process = try getMainProcess(root);
+    const tools = try sparkCompilerPaths(ctx, root, paths, try sparkOptimization(root, process));
     const source = try resolveMainEntrypoint(ctx, root, process);
     const module = try compileHop(ctx, devkit, source);
     const wasm = try std.Io.Dir.cwd().readFileAlloc(ctx.io, module, ctx.allocator, .limited(16 << 20));
     if (!std.mem.startsWith(u8, wasm, "\x00asm\x01\x00\x00\x00")) return error.InvalidHopModule;
-    try copyPath(ctx, runner, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, if (process == .spark) executableFileName("spark") else executableFileName("hop") }));
-    const output = try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "main.wasm" });
-    try ensureOutputTargetWithin(ctx, bundle.resources_dir, output);
-    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = output, .data = wasm });
+    try copyPath(ctx, tools.runner, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, if (process == .spark) executableFileName("spark") else executableFileName("hop") }));
+    if (tools.aot) |compiler| {
+        try compileSparkNative(ctx, root, paths, compiler, module, bundle.exec_dir);
+    } else {
+        const output = try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "main.wasm" });
+        try ensureOutputTargetWithin(ctx, bundle.resources_dir, output);
+        try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = output, .data = wasm });
+    }
     const build = getObjectField(root, "build") orelse return error.InvalidConfig;
     const view = if (getObjectFieldFromObject(build, mainProcessName(process))) |hop| getStringFieldFromObject(hop, "view") else null;
     try copySparkResources(ctx, source, view, thunder, bundle.resources_dir);
@@ -13178,4 +13266,37 @@ test "Spark webview-only projects omit implicit GPU UI inputs but honor configur
     try tmp.dir.writeFile(io, .{ .sub_path = "layout.html", .data = "<main/>" });
     try copySparkResources(&ctx, source, "layout.html", false, dest);
     try std.testing.expect(pathExists(io, try std.fs.path.join(allocator, &.{ dest, "view.html" })));
+}
+
+test "Spark defaults to releaseSmall and requires explicit releaseFast with its own runner" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_][]const u8{
+        \\{"build":{"spark":{}}}
+        ,
+        \\{"build":{"mainProcess":"spark"}}
+        ,
+        \\{"build":{"spark":{"optimize":"releaseSmall"}}}
+        ,
+    }) |text| {
+        const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{});
+        try std.testing.expectEqual(SparkOptimization.releaseSmall, try sparkOptimization(config, try getMainProcess(config)));
+    }
+    const fast = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"spark":{"optimize":"releaseFast"}}}
+    , .{});
+    try std.testing.expectEqual(SparkOptimization.releaseFast, try sparkOptimization(fast, try getMainProcess(fast)));
+    for ([_][]const u8{ "false", "null", "\"ReleaseFast\"", "\"jit\"" }) |value| {
+        const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator, try std.fmt.allocPrint(allocator, "{{\"build\":{{\"spark\":{{\"optimize\":{s}}}}}}}", .{value}), .{});
+        try std.testing.expectError(error.InvalidSparkOptimization, sparkOptimization(config, .spark));
+    }
+    try std.testing.expectEqualStrings(executableFileName("hop"), sparkRunner(true, .releaseSmall));
+    try std.testing.expectEqualStrings(executableFileName("hop-ui"), sparkRunner(false, .releaseSmall));
+    try std.testing.expectEqualStrings(executableFileName("hop-fast"), sparkRunner(true, .releaseFast));
+    try std.testing.expectEqualStrings(executableFileName("hop-ui-fast"), sparkRunner(false, .releaseFast));
+    try std.testing.expectEqualStrings("spark-guest.dylib", try sparkGuestLibrary(.macos));
+    try std.testing.expectEqualStrings("spark-guest.dll", try sparkGuestLibrary(.windows));
+    try std.testing.expectEqualStrings("spark-guest.so", try sparkGuestLibrary(.linux));
+    try std.testing.expectError(error.UnsupportedElectrobunPlatform, sparkGuestLibrary(.ios));
 }

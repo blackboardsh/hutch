@@ -25,6 +25,7 @@ node --test --test-concurrency=1 \
   "$SCRIPT_DIR/../tests/electrobun/helper-runtime.test.js"
 node --test --test-concurrency=1 \
   "$SCRIPT_DIR/../tests/electrobun/build-lifecycle-lock.test.js" \
+  "$SCRIPT_DIR/../tests/electrobun/spark-aot.test.js" \
   "$SCRIPT_DIR/../tests/electrobun/native-zig-cache.test.js" \
   "$SCRIPT_DIR/../tests/electrobun/native-rust-cache.test.js" \
   "$SCRIPT_DIR/../tests/electrobun/cross-architecture-build.test.js" \

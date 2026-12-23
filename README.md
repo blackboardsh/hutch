@@ -372,8 +372,17 @@ changed sources and separates target/profile outputs. Hutch owns
 `CARGO_TARGET_DIR` for these builds. To force a cold Rust build, remove
 `.hutch/cache/rust` while no build is running.
 
-Zig, Bun, and pinned Cottontail applications can build for either architecture
-on the host operating system:
+Spark desktop builds default to `build.spark.optimize: "releaseSmall"` in
+`electrobun.config.ts`. This bundles the guest WASM with the interpreter.
+Choose `"releaseFast"` for a trusted app to compile the guest to a stripped
+native library and omit the guest WASM. This mode requires a devkit with the
+AOT runners and compiler. Hutch resolves the host Zig toolchain, and the
+compiler downloads a pinned WABT archive on first use. Prepopulate its cache
+or set `SPARK_WABT_ARCHIVE` to a verified local archive for offline builds.
+If compilation fails, Hutch stops without falling back to the interpreter.
+
+Spark, Zig, Bun, and pinned Cottontail applications can build for either
+architecture on the host operating system.
 
 ```sh
 hutch electrobun sync --arch=x64
