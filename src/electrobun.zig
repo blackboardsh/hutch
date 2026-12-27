@@ -6675,7 +6675,58 @@ fn hopThunderEnabled(root: std.json.Value) !bool {
     return option.bool;
 }
 
-fn compileHop(ctx: *const Context, devkit: []const u8, source: []const u8) ![]const u8 {
+// A Spark sidecar contains only a Wasm guest and a shared headless worker.
+// The dispatcher's isolated staging directory belongs to this helper alone.
+fn buildSparkSidecar(
+    ctx: *const Context,
+    config: CommandContext,
+    platform_paths: PlatformPaths,
+    bundle: AppBundlePaths,
+    name: []const u8,
+) !sidecars.Guest {
+    const build = getObjectField(config.root, "build") orelse return error.InvalidConfig;
+    const process = try getMainProcess(config.root);
+    if (process != .spark and process != .hop) return error.InvalidMainProcess;
+    // Legacy Hop helpers share Spark's headless defaults, including main.ts.
+    const options = build.get(mainProcessName(process)) orelse std.json.Value{ .object = .empty };
+    if (options != .object) return error.InvalidSparkSidecarOptions;
+    for (options.object.keys()) |key| {
+        if (std.mem.eql(u8, key, "entrypoint")) continue;
+        if (std.mem.eql(u8, key, "optimize") and
+            std.mem.eql(u8, getStringFieldFromObject(options.object, key) orelse "", "releaseSmall")) continue;
+        ctx.writeStderr("hutch electrobun: Spark sidecar {s} only supports entrypoint and optimize=releaseSmall (invalid option: {s})\n", .{ name, key });
+        return error.InvalidSparkSidecarOptions;
+    }
+    const entry = if (options.object.get("entrypoint")) |value| try sidecars.projectPath(value) else "main.ts";
+    const source = try absoluteProjectPath(ctx, entry);
+    try ensureOutputTargetWithin(ctx, ctx.project_root, source);
+    if ((try std.Io.Dir.cwd().statFile(ctx.io, source, .{ .follow_symlinks = false })).kind != .file)
+        return error.InvalidSidecarFile;
+    const devkit = dirnameOrSelf(platform_paths.launcher);
+    const worker = try std.fs.path.join(ctx.allocator, &.{ devkit, executableFileName("spark-worker") });
+    if (!pathExists(ctx.io, worker)) {
+        ctx.writeStderr("hutch electrobun: Spark sidecar {s} needs a target devkit with {s}\n", .{ name, worker });
+        return error.MissingSparkWorker;
+    }
+    const output = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, "main.wasm" });
+    try ensureOutputTargetWithin(ctx, bundle.build_root, output);
+    const module = try compileHop(ctx, devkit, source, output);
+    const wasm = try readHopModule(ctx, module);
+    defer ctx.allocator.free(wasm);
+    if (!outputPathsEqual(module, output)) {
+        try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = output, .data = wasm });
+    }
+    return .{ .executable = worker, .entrypoint = output };
+}
+
+fn readHopModule(ctx: *const Context, module: []const u8) ![]u8 {
+    const wasm = try std.Io.Dir.cwd().readFileAlloc(ctx.io, module, ctx.allocator, .limited(16 << 20));
+    errdefer ctx.allocator.free(wasm);
+    if (!std.mem.startsWith(u8, wasm, "\x00asm\x01\x00\x00\x00")) return error.InvalidHopModule;
+    return wasm;
+}
+
+fn compileHop(ctx: *const Context, devkit: []const u8, source: []const u8, worker_output: ?[]const u8) ![]const u8 {
     if (std.mem.endsWith(u8, source, ".wasm")) return source;
     if (!std.mem.endsWith(u8, source, ".ts")) return error.InvalidHopEntrypoint;
     const compiler = try std.fs.path.join(ctx.allocator, &.{ devkit, "hop-compiler.mjs" });
@@ -6683,11 +6734,11 @@ fn compileHop(ctx: *const Context, devkit: []const u8, source: []const u8) ![]co
         ctx.writeStderr("hutch electrobun: devkit has no Spark compiler at {s}\n", .{compiler});
         return error.MissingHopCompiler;
     }
-    const output = try std.fs.path.join(ctx.allocator, &.{ try ensureCliTempDir(ctx), "main.wasm" });
+    const output = worker_output orelse try std.fs.path.join(ctx.allocator, &.{ try ensureCliTempDir(ctx), "main.wasm" });
     const runtime = try resolveHelperRuntime(ctx);
     defer runtime.close(ctx.io);
     const result = try std.process.run(ctx.allocator, ctx.io, .{
-        .argv = &.{ runtime.executable, compiler, source, output },
+        .argv = if (worker_output != null) &.{ runtime.executable, compiler, source, output, "--worker" } else &.{ runtime.executable, compiler, source, output },
         .cwd = .{ .path = ctx.project_root },
         .environ_map = ctx.environ_map,
         .create_no_window = true,
@@ -6699,6 +6750,83 @@ fn compileHop(ctx: *const Context, devkit: []const u8, source: []const u8) ![]co
         return error.HopCompilationFailed;
     }
     return output;
+}
+
+test "Spark sidecars isolate modules and need no view, UI runner or project compiler for Wasm" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var ctx = Context{ .init = undefined, .io = io, .allocator = a, .environ_map = &env, .self_exe_path = "", .project_root = root };
+    var paths: PlatformPaths = undefined;
+    paths.launcher = try std.fs.path.join(a, &.{ root, "launcher" });
+    var bundle: AppBundlePaths = undefined;
+    try tmp.dir.createDirPath(io, "first");
+    try tmp.dir.createDirPath(io, "second");
+    bundle.build_root = try std.fs.path.join(a, &.{ root, "first" });
+    const worker_name = executableFileName("spark-worker");
+    const wasm = "\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00\x07\x07\x01\x03run\x00\x00\x0a\x06\x01\x04\x00\x41\x07\x0b";
+    try tmp.dir.writeFile(io, .{ .sub_path = "first guest.wasm", .data = wasm });
+    const parse = struct {
+        fn parse(allocator: std.mem.Allocator, json: []const u8) !CommandContext {
+            return .{ .raw_json = json, .build_env = .dev, .root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{}) };
+        }
+    }.parse;
+    const config = try parse(a,
+        \\{"build":{"mainProcess":"spark","spark":{"entrypoint":"first guest.wasm","optimize":"releaseSmall"}}}
+    );
+    try std.testing.expectError(error.MissingSparkWorker, buildSparkSidecar(&ctx, config, paths, bundle, "first"));
+    try tmp.dir.writeFile(io, .{ .sub_path = worker_name, .data = "worker" });
+    const first = try buildSparkSidecar(&ctx, config, paths, bundle, "first");
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, worker_name }), first.executable);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, "first", "main.wasm" }), first.entrypoint);
+    try std.testing.expect(first.assets == null);
+
+    bundle.build_root = try std.fs.path.join(a, &.{ root, "second" });
+    const hop = try parse(a,
+        \\{"build":{"mainProcess":"hop","hop":{"entrypoint":"second.wasm"}}}
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.wasm", .data = "invalid" });
+    try std.testing.expectError(error.InvalidHopModule, buildSparkSidecar(&ctx, hop, paths, bundle, "second"));
+    const another = wasm[0 .. wasm.len - 2] ++ "\x08\x0b";
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.wasm", .data = another });
+    const second = try buildSparkSidecar(&ctx, hop, paths, bundle, "second");
+    try std.testing.expectEqualStrings(first.executable, second.executable);
+    try std.testing.expectEqualStrings(wasm, try readHopModule(&ctx, first.entrypoint));
+    try std.testing.expectEqualStrings(another, try readHopModule(&ctx, second.entrypoint));
+
+    const invalid = try parse(a,
+        \\{"build":{"spark":{"entrypoint":"../outside.wasm"}}}
+    );
+    try std.testing.expectError(error.InvalidSidecarPath, buildSparkSidecar(&ctx, invalid, paths, bundle, "outside"));
+    for ([_][]const u8{
+        \\{"build":{"spark":{"view":"index.html"}}}
+        ,
+        \\{"build":{"spark":{"optimize":"releaseFast"}}}
+    }) |json| {
+        try std.testing.expectError(error.InvalidSparkSidecarOptions, buildSparkSidecar(&ctx, try parse(a, json), paths, bundle, "bad"));
+    }
+
+    if (builtin.os.tag != .windows) {
+        // A shell fixture checks the exact argument vector passed to the
+        // selected compiler, including the worker flag and private output.
+        ctx.helper_runtime = .{ .kind = .bun, .executable = "/bin/sh", .root = null, .local = true };
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.ts", .data = "export function run(): i32 { return 7 }" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "hop-compiler.mjs", .data =
+            \\[ "$#" = 3 ] && [ "$1" = "$PWD/main.ts" ] && [ "$2" = "$PWD/second/main.wasm" ] && [ "$3" = "--worker" ] || exit 1
+            \\/bin/cp "first guest.wasm" "$2"
+        });
+        const source = try parse(a,
+            \\{"build":{"mainProcess":"spark"}}
+        );
+        const compiled = try buildSparkSidecar(&ctx, source, paths, bundle, "second");
+        try std.testing.expectEqualStrings(wasm, try readHopModule(&ctx, compiled.entrypoint));
+    }
 }
 
 fn hasHopScene(html: []const u8) bool {
@@ -6802,9 +6930,9 @@ fn packageHop(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, b
     const process = try getMainProcess(root);
     const tools = try sparkCompilerPaths(ctx, root, paths, try sparkOptimization(root, process));
     const source = try resolveMainEntrypoint(ctx, root, process);
-    const module = try compileHop(ctx, devkit, source);
-    const wasm = try std.Io.Dir.cwd().readFileAlloc(ctx.io, module, ctx.allocator, .limited(16 << 20));
-    if (!std.mem.startsWith(u8, wasm, "\x00asm\x01\x00\x00\x00")) return error.InvalidHopModule;
+    const module = try compileHop(ctx, devkit, source, null);
+    const wasm = try readHopModule(ctx, module);
+    defer ctx.allocator.free(wasm);
     try copyPath(ctx, tools.runner, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, if (process == .spark) executableFileName("spark") else executableFileName("hop") }));
     if (tools.aot) |compiler| {
         try compileSparkNative(ctx, root, paths, compiler, module, bundle.exec_dir);
