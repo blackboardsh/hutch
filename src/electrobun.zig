@@ -5866,30 +5866,57 @@ fn buildGoMainExecutable(ctx: *const Context, config: CommandContext, platform_p
         projection.go_manifest,
         projection.go_module,
     );
-    const leased_go_toolchain = try resolveBuildToolchain(ctx, config.root, platform_paths, .go);
-    defer leased_go_toolchain.close(ctx.io);
-    const go_toolchain = leased_go_toolchain.resolution;
-    const go_binary = go_toolchain.binary;
-
     const temp_build_dir = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, ".electrobun-go-main", try std.fmt.allocPrint(ctx.allocator, "{s}-{s}", .{ osName(), ctx.target.archName() }) });
     try recreateDirWithin(ctx, bundle.build_root, temp_build_dir);
+    const output = try std.fs.path.join(ctx.allocator, &.{ temp_build_dir, executableFileName("main") });
+    return buildGoExecutable(ctx, config, platform_paths, main_package, output, projection.go_root);
+}
 
-    const go_out_bin = try std.fs.path.join(ctx.allocator, &.{ temp_build_dir, executableFileName("main") });
+// A helper is a standalone Go module. The dispatcher supplies an isolated
+// per-name build directory and a project root relative to the app project.
+// No app SDK dependency, launcher, or application lifecycle is injected.
+fn buildGoSidecar(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths, name: []const u8) ![]const u8 {
+    const package = try validateGoModulePackage(ctx.io, ctx.allocator, ctx.project_root, config.root);
+    const file = if (builtin.os.tag == .windows) try std.mem.concat(ctx.allocator, u8, &.{ name, ".exe" }) else name;
+    const output = try safeOutputJoin(ctx, bundle.build_root, file);
+    return buildGoExecutable(ctx, config, platform_paths, package, output, null);
+}
+
+fn buildGoExecutable(
+    ctx: *const Context,
+    config: CommandContext,
+    platform_paths: PlatformPaths,
+    package: []const u8,
+    output: []const u8,
+    sdk_root: ?[]const u8,
+) ![]const u8 {
+    const leased_go_toolchain = try resolveBuildToolchain(ctx, config.root, platform_paths, .go);
+    defer leased_go_toolchain.close(ctx.io);
+    var leased_zig_toolchain: ?toolchain_store.LeasedResolution = null;
+    defer if (leased_zig_toolchain) |leased| leased.close(ctx.io);
+    if (builtin.os.tag == .windows) {
+        leased_zig_toolchain = try resolveBuildToolchain(ctx, config.root, platform_paths, .zig);
+    }
+    return runGoBuild(ctx, config.build_env, package, output, sdk_root, leased_go_toolchain.resolution, if (leased_zig_toolchain) |leased| leased.resolution.binary else null);
+}
+
+fn runGoBuild(
+    ctx: *const Context,
+    build_env: BuildEnvironment,
+    main_package: []const u8,
+    go_out_bin: []const u8,
+    sdk_root: ?[]const u8,
+    go_toolchain: toolchain_store.Resolution,
+    zig_binary: ?[]const u8,
+) ![]const u8 {
+    const go_binary = go_toolchain.binary;
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(ctx.allocator);
-    try appendGoBuildArguments(ctx.allocator, &argv, go_binary, go_out_bin, main_package, config.build_env);
+    try appendGoBuildArguments(ctx.allocator, &argv, go_binary, go_out_bin, main_package, build_env);
 
     var env_map = std.process.Environ.Map.init(ctx.allocator);
     defer env_map.deinit();
     try inheritCurrentEnvironmentFromContext(ctx, &env_map);
-    var zig_binary: ?[]const u8 = null;
-    var leased_zig_toolchain: ?toolchain_store.LeasedResolution = null;
-    defer if (leased_zig_toolchain) |leased| leased.close(ctx.io);
-    if (builtin.os.tag == .windows) {
-        const leased = try resolveBuildToolchain(ctx, config.root, platform_paths, .zig);
-        zig_binary = leased.resolution.binary;
-        leased_zig_toolchain = leased;
-    }
     try configureGoBuildEnvironment(
         ctx.allocator,
         &env_map,
@@ -5897,12 +5924,7 @@ fn buildGoMainExecutable(ctx: *const Context, config: CommandContext, platform_p
         go_toolchain.root,
         zig_binary,
     );
-    try validateGoSdkDependency(
-        ctx,
-        go_binary,
-        &env_map,
-        projection.go_root,
-    );
+    if (sdk_root) |sdk| try validateGoSdkDependency(ctx, go_binary, &env_map, sdk);
 
     const result = try std.process.run(ctx.allocator, ctx.io, .{
         .argv = argv.items,
@@ -5991,6 +6013,15 @@ fn validateGoProject(
     {
         return error.GoSdkNotFound;
     }
+    return validateGoModulePackage(io, allocator, project_root, root);
+}
+
+fn validateGoModulePackage(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    project_root: []const u8,
+    root: std.json.Value,
+) ![]const u8 {
     const project_manifest = try std.fs.path.join(allocator, &.{ project_root, "go.mod" });
     if (!pathExists(io, project_manifest)) return error.GoModuleNotFound;
 
@@ -6176,6 +6207,54 @@ fn validateGoSdkDependencyJson(
     else
         std.mem.eql(u8, actual, expected);
     if (!matches) return error.ElectrobunGoSdkReplacementMismatch;
+}
+
+test "Go sidecar selects its own module, package and toolchain without the app SDK" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"build":{"mainProcess":"go","go":{"package":"./cmd/worker","version":"1.26.10"}}}
+    , .{});
+    try std.testing.expectEqualStrings("1.26.10", try configuredToolchainVersion(json, .go, "1.25.0"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "go.mod", .data = "module app\n" });
+    try tmp.dir.createDirPath(io, "Worker 名");
+    const root = try tmp.dir.realPathFileAlloc(io, "Worker 名", a);
+    try std.testing.expectError(error.GoModuleNotFound, validateGoModulePackage(io, a, root, json));
+    try tmp.dir.writeFile(io, .{ .sub_path = "Worker 名/go.mod", .data = "module example.org/worker\ngo 1.24\n" });
+    try std.testing.expectError(error.GoMainPackageNotFound, validateGoModulePackage(io, a, root, json));
+    try tmp.dir.createDirPath(io, "Worker 名/cmd/worker");
+    const package = try validateGoModulePackage(io, a, root, json);
+    try std.testing.expectEqualStrings("./cmd/worker", package);
+    try std.testing.expectError(error.InvalidGoPackage, absoluteGoPackagePath(a, root, "./../app"));
+
+    // Opt into the real build with HUTCH_TEST_GO=/absolute/path/to/go.
+    // The fixture has no network dependencies or projected Electrobun SDK.
+    var env = try std.testing.environ.createMap(a);
+    defer env.deinit();
+    const go = env.get("HUTCH_TEST_GO") orelse return;
+    const zig = env.get("HUTCH_TEST_ZIG");
+    const ctx = Context{ .init = undefined, .io = io, .allocator = a, .environ_map = &env, .self_exe_path = "", .project_root = root };
+    try tmp.dir.writeFile(io, .{ .sub_path = "Worker 名/cmd/worker/main.go", .data =
+        \\package main
+        \\import ("fmt"; "os")
+        \\func main() { fmt.Print(os.Args[1]) }
+    });
+    const file = executableFileName("indexer");
+    const output = try std.fs.path.join(a, &.{ root, file });
+    _ = try runGoBuild(&ctx, .stable, package, output, null, .{ .binary = go, .root = null, .version = "1.26.10", .system = true }, zig);
+    const raw = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.fmt.allocPrint(a,
+        \\{{"indexer":{{"root":"Worker 名","binary":"{s}"}}}}
+    , .{file}), .{});
+    const plans = try sidecars.resolve(a, .native(), raw);
+    _ = try sidecars.stage(a, io, .native(), tmp.dir, tmp.dir, plans);
+    const staged = try tmp.dir.realPathFileAlloc(io, try std.fs.path.join(a, &.{ "sidecars", "indexer", file }), a);
+    const result = try std.process.run(a, io, .{ .argv = &.{ staged, "headless 子" }, .create_no_window = true });
+    try std.testing.expectEqual(0, termExitCode(result.term));
+    try std.testing.expectEqualStrings("headless 子", result.stdout);
 }
 
 test "Go v2 build arguments use the project module package" {
