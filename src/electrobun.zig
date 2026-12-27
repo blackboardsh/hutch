@@ -5757,36 +5757,56 @@ test "Rust compiler wrappers cannot override the resolved rustc" {
     try std.testing.expectEqualStrings("", env_map.get("RUSTC_WORKSPACE_WRAPPER").?);
 }
 
-fn openProjectRustCache(ctx: *const Context) !struct { directory: std.Io.Dir, path: []const u8 } {
+fn openProjectRustCache(ctx: *const Context, helper: ?[]const u8) !struct { directory: std.Io.Dir, path: []const u8 } {
     var state = try project_state.open(ctx.io, ctx.project_root, .create, .{});
     defer state.close(ctx.io);
     var caches = try project_state.openChild(ctx.io, state, "cache", .create, .{});
     defer caches.close(ctx.io);
-    const directory = try project_state.openChild(ctx.io, caches, "rust", .create, .{});
+    // Two helpers may both declare a Cargo binary called "main", even when
+    // they share the same project root. Keep their target directories disjoint.
+    const cache_name = if (helper) |name| try std.mem.concat(ctx.allocator, u8, &.{ "rust-", name }) else "rust";
+    const directory = try project_state.openChild(ctx.io, caches, cache_name, .create, .{});
     errdefer directory.close(ctx.io);
     return .{
         .directory = directory,
-        .path = try std.fs.path.join(ctx.allocator, &.{ ctx.project_root, ".hutch", "cache", "rust" }),
+        .path = try std.fs.path.join(ctx.allocator, &.{ ctx.project_root, ".hutch", "cache", cache_name }),
     };
 }
 
 fn buildRustMainExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, _: AppBundlePaths) ![]const u8 {
+    return buildRustExecutable(ctx, config, platform_paths, try rustProject(ctx, config.root), null);
+}
+
+fn buildRustSidecar(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, _: AppBundlePaths, name: []const u8) ![]const u8 {
+    const project = try configuredRustProject(config.root);
+    const path = if (std.mem.startsWith(u8, project.manifest, "./")) project.manifest[2..] else project.manifest;
+    try validateSafeRelativeOutputPath(path);
+    const manifest = try absoluteProjectPath(ctx, path);
+    const canonical = std.Io.Dir.cwd().realPathFileAlloc(ctx.io, manifest, ctx.allocator) catch return error.RustManifestNotFound;
+    if (!projectPathContains(ctx.project_root, canonical)) return error.InvalidSidecarPath;
+    return buildRustExecutable(ctx, config, platform_paths, .{ .manifest = manifest, .binary = project.binary }, name);
+}
+
+fn buildRustExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, project: RustProject, helper: ?[]const u8) ![]const u8 {
     const leased_rust_toolchain = try resolveBuildToolchain(ctx, config.root, platform_paths, .rust);
     defer leased_rust_toolchain.close(ctx.io);
     const rust_toolchain = leased_rust_toolchain.resolution;
     const cargo_binary = try toolchain_store.rustCargoBinary(ctx.allocator, rust_toolchain);
 
-    const projection = platform_paths.projection orelse return error.ElectrobunDevkitNotProjected;
-    if (!pathExists(ctx.io, projection.rust_manifest)) return error.RustSdkManifestNotFound;
+    // A standalone helper need not link the desktop SDK.
+    const sdk_manifest = if (helper == null) blk: {
+        const projection = platform_paths.projection orelse return error.ElectrobunDevkitNotProjected;
+        if (!pathExists(ctx.io, projection.rust_manifest)) return error.RustSdkManifestNotFound;
+        break :blk projection.rust_manifest;
+    } else null;
 
-    const project = try rustProject(ctx, config.root);
     if (!pathExists(ctx.io, project.manifest)) return error.RustManifestNotFound;
 
     // Packaging recreates build_root on every build. Keep Cargo's dependency
     // artifacts in project state, as we do for Zig's compiler cache. Cargo
     // separates target triples/profiles and invalidates changed inputs itself.
     // Avoid redundant path components: MSVC's linker still has MAX_PATH limits.
-    const cache = try openProjectRustCache(ctx);
+    const cache = try openProjectRustCache(ctx, helper);
     defer cache.directory.close(ctx.io);
     const cargo_target_dir = cache.path;
 
@@ -5822,13 +5842,9 @@ fn buildRustMainExecutable(ctx: *const Context, config: CommandContext, platform
     }
     if (builtin.os.tag == .macos) try env_map.put("MACOSX_DEPLOYMENT_TARGET", "14.0");
 
-    try validateRustSdkDependency(
-        ctx,
-        cargo_binary,
-        project.manifest,
-        projection.rust_manifest,
-        &env_map,
-    );
+    if (sdk_manifest) |expected| {
+        try validateRustSdkDependency(ctx, cargo_binary, project.manifest, expected, &env_map);
+    }
 
     const result = try std.process.run(ctx.allocator, ctx.io, .{
         .argv = argv.items,

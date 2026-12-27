@@ -208,3 +208,92 @@ fn main() {
     rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+// Two standalone crates share both a helper root and a binary name with the
+// desktop application. Neither helper links the SDK or needs a window.
+test("Rust sidecars stage isolated locked Cargo outputs and rebuild edited helpers", { timeout: 180_000 }, () => {
+  const fixture = realpathSync(mkdtempSync(join(tmpdir(), "hc-rs-")));
+  try {
+    const project = join(fixture, "p");
+    const core = join(fixture, "core");
+    const hutch = join(hutchRoot, "zig-out", "bin", executableName("hutch"));
+    const engine = join(hutchRoot, "zig-out", "bin", executableName("hutch-engine"));
+    const cottontail = resolveCottontail(hutch, engine);
+    const host = hostContract();
+    const version = "2.0.0-test.rust-sidecars";
+    const rustVersion = /^rustc (\d+\.\d+\.\d+)\b/.exec(run("rustc", ["--version"]).stdout)[1];
+    const env = {
+      ...process.env, COTTONTAIL_BINARY: cottontail, DASH_COTTONTAIL: cottontail,
+      HUTCH_ENGINE_BINARY: engine, HUTCH_ELECTROBUN_DEVKIT_ROOT: core,
+      HUTCH_HOME: join(fixture, "home"), DASH_HOME: join(fixture, "dash"),
+      DASH_RELEASE_OFFLINE: "1", HUTCH_NO_UPDATE_CHECK: "1", CARGO_NET_OFFLINE: "true",
+    };
+    delete env.COTTONTAIL_ELECTROBUN_PACKAGE;
+    delete env.HUTCH_ELECTROBUN_BUILD_LOCK;
+    createCoreFixture(core, version, host);
+    const supervisor = host.core.replace("ElectrobunCore", "ElectrobunSidecars");
+    writeFixtureFile(join(core, supervisor), "fixture");
+    writeFixtureFile(join(project, "hutch.config.ts"), `export default { electrobun: { version: "${version}" } };\n`);
+    const root = "tools 雪";
+    const helper = (manifest) => ({ mainProcess: "rust", root, rust: { version: rustVersion, manifest, binary: "main" } });
+    const config = {
+      app: { name: "Demo", identifier: "dev.demo.rust", version: "0.0.0" },
+      build: {
+        mainProcess: "rust", rust: { version: rustVersion, binary: "main" },
+        sidecars: { scan: helper("a/Cargo.toml"), render: helper("b/Cargo.toml") },
+        mac: { icons: null, codesign: false, notarize: false, bundleCEF: false, bundleWGPU: false },
+        win: { bundleCEF: false, bundleWGPU: false }, linux: { bundleCEF: false, bundleWGPU: false },
+      },
+    };
+    writeFixtureFile(join(project, "electrobun.config.ts"), `export default ${JSON.stringify(config)};\n`);
+    for (const name of ["app", "a", "b"]) {
+      const dir = name === "app" ? project : join(project, root, name);
+      writeFixtureFile(join(dir, "Cargo.toml"), `[package]
+name = "${name}"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "main"
+path = "main.rs"
+${name === "app" ? '[dependencies]\nelectrobun = { path = ".hutch/devkit/rust-sdk" }' : ""}
+`);
+      writeFixtureFile(join(dir, "Cargo.lock"), `version = 4
+[[package]]
+name = "${name}"
+version = "0.1.0"
+${name === "app" ? 'dependencies = ["electrobun"]\n[[package]]\nname = "electrobun"\nversion = "2.0.0"' : ""}
+`);
+      writeFixtureFile(join(dir, "main.rs"), `fn main() { println!("${name}"); }\n`);
+    }
+
+    const bundle = join(project, "build", `dev-${host.os}-${host.arch}`,
+      process.platform === "darwin" ? "Demo-dev.app/Contents" : "Demo-dev");
+    const staged = join(bundle, "Resources", "sidecars");
+    const build = () => run(hutch, ["electrobun", "build", "--env=dev"], { cwd: project, env });
+    const verify = (expected) => {
+      const manifest = JSON.parse(readFileSync(join(staged, "sidecars.json"), "utf8"));
+      assert.equal(run(join(bundle, process.platform === "darwin" ? "MacOS" : "bin", executableName("main")), []).stdout.trim(), "app");
+      for (const [key, value] of Object.entries(expected)) {
+        const entry = manifest.sidecars[key];
+        assert.equal(entry.runtime, "rust");
+        assert.equal(entry.executable, `${key}/${executableName(key)}`);
+        assert.equal(run(join(staged, entry.executable), []).stdout.trim(), value);
+      }
+    };
+    build();
+    verify({ scan: "a", render: "b" });
+    writeFixtureFile(join(project, root, "a", "main.rs"), 'fn main() { println!("edited"); }\n');
+    build();
+    verify({ scan: "edited", render: "b" });
+    rmSync(join(project, root, "a", "Cargo.lock"));
+    assert.throws(build, /RustBuildFailed|--locked/);
+    if (process.platform !== "win32") {
+      const manifest = join(project, root, "a", "Cargo.toml");
+      rmSync(manifest);
+      symlinkSync(join(project, "Cargo.toml"), manifest);
+      assert.throws(build, /InvalidSidecarPath/);
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
