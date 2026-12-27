@@ -509,6 +509,24 @@ test "headless Spark workers reject native desktop optimization at config resolu
     try std.testing.expectError(error.InvalidSparkSidecarOptions, resolve(a, .native(), raw));
 }
 
+test "runtime sharing compares the final partial chunk even for equal-sized copies" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var data: [16384 + 1]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "first", .data = &data });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second", .data = &data });
+    const first = try tmp.dir.realPathFileAlloc(io, "first", a);
+    defer a.free(first);
+    const second = try tmp.dir.realPathFileAlloc(io, "second", a);
+    defer a.free(second);
+    try std.testing.expect(try sameRuntime(io, first, second));
+    data[data.len - 1] = 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "second", .data = &data });
+    try std.testing.expect(!try sameRuntime(io, first, second));
+}
+
 test "source adapters share compatible runtimes, stage native outputs and isolate guest assets" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
