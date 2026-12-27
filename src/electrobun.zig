@@ -9635,13 +9635,21 @@ fn watchSignature(parent: *const Context, root: std.json.Value) !u64 {
     defer roots.deinit(ctx.allocator);
 
     var hasher = std.hash.Wyhash.init(0);
+    const build = getObjectField(root, "build") orelse return hasher.final();
+    // Compare normalized host paths. Resolve once per root, not for every
+    // file visited, and keep the original path for filesystem operations.
+    const outputs = [_][]const u8{
+        try std.fs.path.resolve(ctx.allocator, &.{ ctx.project_root, getStringFieldFromObject(build, "buildFolder") orelse "build" }),
+        try std.fs.path.resolve(ctx.allocator, &.{ ctx.project_root, getStringFieldFromObject(build, "artifactFolder") orelse "artifacts" }),
+    };
     for (roots.items) |root_path| {
         if (!pathExists(ctx.io, root_path)) continue;
+        const normalized = try std.fs.path.resolve(ctx.allocator, &.{root_path});
 
         if (std.Io.Dir.cwd().statFile(ctx.io, root_path, .{})) |stat| {
             if (stat.kind == .file) {
-                if (!try shouldIgnoreWatchPath(ctx, root, root_path)) {
-                    hasher.update(root_path);
+                if (!shouldIgnoreWatchPath(ctx, build, outputs, normalized)) {
+                    hasher.update(normalized);
                     hasher.update(std.mem.asBytes(&stat.size));
                     hasher.update(std.mem.asBytes(&stat.mtime));
                 }
@@ -9657,9 +9665,9 @@ fn watchSignature(parent: *const Context, root: std.json.Value) !u64 {
 
         while (try walker.next(ctx.io)) |entry| {
             if (entry.kind != .file) continue;
-            const full_path = try std.fs.path.join(ctx.allocator, &.{ root_path, entry.path });
-            if (try shouldIgnoreWatchPath(ctx, root, full_path)) continue;
-            const stat = std.Io.Dir.cwd().statFile(ctx.io, full_path, .{}) catch continue;
+            const full_path = try std.fs.path.join(ctx.allocator, &.{ normalized, entry.path });
+            if (shouldIgnoreWatchPath(ctx, build, outputs, full_path)) continue;
+            const stat = entry.dir.statFile(ctx.io, entry.basename, .{}) catch continue;
             hasher.update(full_path);
             hasher.update(std.mem.asBytes(&stat.size));
             hasher.update(std.mem.asBytes(&stat.mtime));
@@ -9756,7 +9764,7 @@ fn dirnameOrSelf(path: []const u8) []const u8 {
     return std.fs.path.dirname(path) orelse path;
 }
 
-fn shouldIgnoreWatchPath(ctx: *const Context, root: std.json.Value, full_path: []const u8) !bool {
+fn shouldIgnoreWatchPath(ctx: *const Context, build: std.json.ObjectMap, outputs: [2][]const u8, full_path: []const u8) bool {
     if (std.mem.indexOf(u8, full_path, "/node_modules/") != null) return true;
     if (std.mem.indexOf(u8, full_path, "\\node_modules\\") != null) return true;
     if (std.mem.indexOf(u8, full_path, "/.cottontail-tmp/") != null) return true;
@@ -9764,18 +9772,13 @@ fn shouldIgnoreWatchPath(ctx: *const Context, root: std.json.Value, full_path: [
     if (std.mem.indexOf(u8, full_path, "/.hutch/") != null) return true;
     if (std.mem.indexOf(u8, full_path, "\\.hutch\\") != null) return true;
 
-    const build = getObjectField(root, "build") orelse return false;
-    const build_folder = getStringFieldFromObject(build, "buildFolder") orelse "build";
-    const artifact_folder = getStringFieldFromObject(build, "artifactFolder") orelse "artifacts";
-    const build_root = try std.fs.path.join(ctx.allocator, &.{ ctx.project_root, build_folder });
-    const artifact_root = try std.fs.path.join(ctx.allocator, &.{ ctx.project_root, artifact_folder });
-
-    if (std.mem.startsWith(u8, full_path, build_root)) return true;
-    if (std.mem.startsWith(u8, full_path, artifact_root)) return true;
+    for (outputs) |output| {
+        if (projectPathContains(output, full_path)) return true;
+    }
 
     if (getValueFieldFromObject(build, "watchIgnore")) |ignore_value| {
         if (ignore_value == .array) {
-            const relative = if (std.mem.startsWith(u8, full_path, ctx.project_root))
+            const relative = if (projectPathContains(ctx.project_root, full_path))
                 full_path[@min(full_path.len, ctx.project_root.len + 1)..]
             else
                 full_path;
@@ -14139,4 +14142,49 @@ test "watch signature tracks only selected custom sidecar files" {
     try std.testing.expect(before != worker);
     try tmp.dir.writeFile(io, .{ .sub_path = "vendor/data", .data = "updated" });
     try std.testing.expect(worker != try watchSignature(&ctx, config));
+}
+
+test "watch signature distinguishes output directories from sibling main and sidecar sources" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var init: std.process.Init = undefined;
+    init.gpa = std.testing.allocator;
+    const ctx = Context{ .init = init, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"bun":{"entrypoint":"build-tools/main.ts"},
+        \\ "sidecars":{"worker":{"root":"artifacts-src","mainProcess":"bun","bun":{"entrypoint":"src/main.ts"}}},
+        \\ "watch":["./build/dev/out","./artifacts/dev/out"]}}
+    , .{});
+    const custom = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"bun":{"entrypoint":"./src/main.ts"},
+        \\ "buildFolder":"src/out","artifactFolder":"src/dist"}}
+    , .{});
+    try checkWatchOutputs(&ctx, tmp.dir, config, .{ "build-tools/main.ts", "artifacts-src/src/main.ts" }, .{ "build/dev/out", "artifacts/dev/out" });
+    try checkWatchOutputs(&ctx, tmp.dir, custom, .{ "src/out-tools/lib.ts", "src/dist.ts" }, .{ "src/out/dev/app", "src/dist/package" });
+}
+
+fn checkWatchOutputs(ctx: *const Context, dir: std.Io.Dir, config: std.json.Value, sources: [2][]const u8, outputs: [2][]const u8) !void {
+    const io = ctx.io;
+    for (sources ++ outputs) |file| {
+        try dir.createDirPath(io, std.fs.path.dirname(file).?);
+        try dir.writeFile(io, .{ .sub_path = file, .data = "original" });
+    }
+    var signature = try watchSignature(ctx, config);
+    for (sources) |file| {
+        try dir.writeFile(io, .{ .sub_path = file, .data = "edited" });
+        const next = try watchSignature(ctx, config);
+        try std.testing.expect(next != signature);
+        signature = next;
+    }
+    for (outputs) |file| {
+        try dir.writeFile(io, .{ .sub_path = file, .data = "generated" });
+        try std.testing.expectEqual(signature, try watchSignature(ctx, config));
+    }
 }
