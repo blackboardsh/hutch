@@ -42,7 +42,7 @@ fn validateName(name: String) !void {
     }
 }
 
-fn projectPath(value: Value) !String {
+pub fn projectPath(value: Value) !String {
     if (value != .string) return error.InvalidSidecarPath;
     const path = if (std.mem.startsWith(u8, value.string, "./")) value.string[2..] else value.string;
     var parts = std.mem.splitScalar(u8, path, '/');
@@ -127,6 +127,7 @@ pub fn resolve(allocator: Allocator, target: Target, value: ?Value) ![]const Pla
             if (!eq(key, "root") and !eq(key, "binary") and !eq(key, "files") and !eq(key, "launch")) return error.UnknownSidecarOption;
         }
         const binary = try binaryFor(obj.get("binary") orelse return error.MissingSidecarBinary, selected);
+        if (builtin.os.tag == .windows and !std.ascii.endsWithIgnoreCase(binary, ".exe")) return error.InvalidWindowsSidecarExecutable;
         const root = obj.get("root") orelse Value{ .string = "." };
         const files = try stringList(allocator, obj.get("files"), false);
         try unique(files, binary);
@@ -268,6 +269,7 @@ pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, res
             });
         }
         const json = try std.json.Stringify.valueAlloc(allocator, manifest, .{});
+        if (json.len >= 1024 * 1024) return error.SidecarManifestTooLarge;
         const output = try dir.createFile(io, "sidecars.json", .{ .exclusive = true });
         defer output.close(io);
         try output.writeStreamingAll(io, json);
@@ -289,9 +291,9 @@ test "custom helper staging reads the current architecture and preserves the lau
     try dir.createDirPath(io, "Vendor 名/files");
     try dir.writeFile(io, .{ .sub_path = "Vendor 名/files/data.txt", .data = "hi" });
     const exe = try std.process.executablePathAlloc(io, a);
-    try Dir.cwd().copyFile(exe, dir, "Vendor 名/files/tool", io, .{});
+    try Dir.cwd().copyFile(exe, dir, "Vendor 名/files/tool.exe", io, .{});
     const raw = try std.json.parseFromSliceLeaky(Value, a,
-        \\{"converter":{"root":"./Vendor 名","binary":"files/tool","files":["./files/data.txt"],"launch":{"allowArgs":true,"env":["LANG"]}}}
+        \\{"converter":{"root":"./Vendor 名","binary":"files/tool.exe","files":["./files/data.txt"],"launch":{"allowArgs":true,"env":["LANG"]}}}
     , .{});
     const plans = try resolve(a, .native(), raw);
     const result = try stage(a, io, .native(), dir, dir, plans);
@@ -299,7 +301,7 @@ test "custom helper staging reads the current architecture and preserves the lau
     const manifest = try std.json.parseFromSliceLeaky(Manifest, a, json, .{});
     const entry = manifest.sidecars.map.get("converter").?;
     try std.testing.expectEqualStrings("binary", entry.runtime);
-    try std.testing.expectEqualStrings("converter/files/tool", entry.executable);
+    try std.testing.expectEqualStrings("converter/files/tool.exe", entry.executable);
     try std.testing.expect(entry.launch.allowArgs);
     try std.testing.expectEqualStrings("LANG", entry.launch.env[0]);
     try std.testing.expectEqualStrings("hi", try dir.readFileAlloc(io, "sidecars/converter/files/data.txt", a, .limited(8)));
@@ -318,13 +320,13 @@ test "target map matches the Electrobun fixture and launch permissions default t
         try std.testing.expectEqualStrings(item.string, try binaryFor(targets, key));
     }
     const fixture = try std.json.parseFromSliceLeaky(Value, a,
-        \\{"converter":{"root":"vendor","binary":"convert"}}
+        \\{"converter":{"root":"vendor","binary":"convert.exe"}}
     , .{});
     const plans = try resolve(a, .native(), fixture);
     const plan = plans[0];
     const entry = Entry{ .executable = try std.fmt.allocPrint(a, "{s}/{s}", .{ plan.name, plan.binary }), .launch = plan.launch };
     try std.testing.expectEqualStrings(
-        \\{"runtime":"binary","executable":"converter/convert","launch":{"allowArgs":false,"env":[]}}
+        \\{"runtime":"binary","executable":"converter/convert.exe","launch":{"allowArgs":false,"env":[]}}
     , try std.json.Stringify.valueAlloc(a, entry, .{}));
 }
 
@@ -334,17 +336,17 @@ test "reject invalid declarations before staging any sidecars" {
     const a = arena.allocator();
     for ([_]struct { String, anyerror }{
         .{ "{\"a\":{\"mainProcess\":\"bun\"}}", error.UnsupportedSourceSidecar },
-        .{ "{\"a\":{\"binary\":\"x\",\"rust\":{}}}", error.UnknownSidecarOption },
+        .{ "{\"a\":{\"binary\":\"x.exe\",\"rust\":{}}}", error.UnknownSidecarOption },
         .{ "{\"a\":{\"binary\":{}}}", error.MissingSidecarTarget },
         .{ "{\"a\":{\"binary\":{\"win-32\":\"x\"}}}", error.InvalidSidecarTarget },
-        .{ "{\"aux\":{\"binary\":\"x\"}}", error.InvalidSidecarName },
-        .{ "{\"tool\":{\"binary\":\"x\"},\"Tool\":{\"binary\":\"y\"}}", error.DuplicateSidecarValue },
+        .{ "{\"aux\":{\"binary\":\"x.exe\"}}", error.InvalidSidecarName },
+        .{ "{\"tool\":{\"binary\":\"x.exe\"},\"Tool\":{\"binary\":\"y\"}}", error.DuplicateSidecarValue },
         .{ "{\"a\":{\"binary\":\"../x\"}}", error.InvalidSidecarPath },
-        .{ "{\"a\":{\"binary\":\"x\",\"files\":[\"X\"]}}", error.DuplicateSidecarValue },
-        .{ "{\"a\":{\"binary\":\"x\",\"root\":\"C:/project\"}}", error.InvalidSidecarPath },
-        .{ "{\"a\":{\"binary\":\"x\",\"launch\":{\"env\":[\"A=1\"]}}}", error.InvalidSidecarEnvironment },
-        .{ "{\"a\":{\"binary\":\"x\",\"launch\":{\"env\":[\"Path\",\"PATH\"]}}}", error.DuplicateSidecarValue },
-        .{ "{\"a\":{\"binary\":\"x\",\"launch\":{\"shell\":true}}}", error.InvalidSidecarLaunch },
+        .{ "{\"a\":{\"binary\":\"x.exe\",\"files\":[\"X.exe\"]}}", error.DuplicateSidecarValue },
+        .{ "{\"a\":{\"binary\":\"x.exe\",\"root\":\"C:/project\"}}", error.InvalidSidecarPath },
+        .{ "{\"a\":{\"binary\":\"x.exe\",\"launch\":{\"env\":[\"A=1\"]}}}", error.InvalidSidecarEnvironment },
+        .{ "{\"a\":{\"binary\":\"x.exe\",\"launch\":{\"env\":[\"Path\",\"PATH\"]}}}", error.DuplicateSidecarValue },
+        .{ "{\"a\":{\"binary\":\"x.exe\",\"launch\":{\"shell\":true}}}", error.InvalidSidecarLaunch },
     }) |case| {
         const raw = try std.json.parseFromSliceLeaky(Value, a, case[0], .{});
         try std.testing.expectError(case[1], resolve(a, .native(), raw));
@@ -362,18 +364,18 @@ test "empty, malformed and linked payloads leave no partial staging files" {
     const none = try stage(a, io, .native(), dir, dir, try resolve(a, .native(), null));
     try std.testing.expectEqual(@as(u64, 0), none.total_bytes);
     const plans = try resolve(a, .native(), try std.json.parseFromSliceLeaky(Value, a,
-        \\{"tool":{"binary":"my-tool"}}
+        \\{"tool":{"binary":"my-tool.exe"}}
     , .{}));
-    try dir.writeFile(io, .{ .sub_path = "my-tool", .data = &(@as([128]u8, @splat(0))) });
+    try dir.writeFile(io, .{ .sub_path = "my-tool.exe", .data = &(@as([128]u8, @splat(0))) });
     if (builtin.os.tag != .windows) {
-        try dir.setFilePermissions(io, "my-tool", .fromMode(0o644), .{});
+        try dir.setFilePermissions(io, "my-tool.exe", .fromMode(0o644), .{});
         try std.testing.expectError(error.MissingSidecarExecutePermission, stage(a, io, .native(), dir, dir, plans));
-        try dir.setFilePermissions(io, "my-tool", .fromMode(0o755), .{});
+        try dir.setFilePermissions(io, "my-tool.exe", .fromMode(0o755), .{});
     }
     try std.testing.expectError(error.WrongSidecarExecutable, stage(a, io, .native(), dir, dir, plans));
     if (builtin.os.tag != .windows) {
-        try dir.deleteFile(io, "my-tool");
-        try dir.symLink(io, "another-file", "my-tool", .{});
+        try dir.deleteFile(io, "my-tool.exe");
+        try dir.symLink(io, "another-file", "my-tool.exe", .{});
         try std.testing.expectError(error.InvalidSidecarFile, stage(a, io, .native(), dir, dir, plans));
     }
     try std.testing.expectError(error.FileNotFound, dir.statFile(io, ".hutch-sidecars", .{}));

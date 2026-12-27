@@ -6708,6 +6708,22 @@ fn copySparkResources(ctx: *const Context, source: []const u8, view: ?[]const u8
     }
 }
 
+fn copySidecarSupervisor(ctx: *const Context, core: []const u8, exec_dir: []const u8) !u64 {
+    const name = switch (builtin.os.tag) {
+        .macos => "libElectrobunSidecars.dylib",
+        .windows => "ElectrobunSidecars.dll",
+        else => "libElectrobunSidecars.so",
+    };
+    const path = try std.fs.path.join(ctx.allocator, &.{ dirnameOrSelf(core), name });
+    const stat = std.Io.Dir.cwd().statFile(ctx.io, path, .{ .follow_symlinks = false }) catch |err| {
+        ctx.writeStderr("hutch electrobun: build.sidecars requires a devkit with {s} beside Core, missing {s} ({t})\n", .{ name, path, err });
+        return error.SidecarSupervisorUnavailable;
+    };
+    if (stat.kind != .file or stat.size == 0) return error.InvalidSidecarSupervisorLibrary;
+    try copyPath(ctx, path, try std.fs.path.join(ctx.allocator, &.{ exec_dir, name }));
+    return stat.size;
+}
+
 fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void {
     const platform_paths = try getPlatformPaths(ctx, config.root);
     const bundle = try appBundlePaths(ctx, config);
@@ -6821,6 +6837,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     try installBundleAssets(ctx, config, bundle, true);
 
     if (config.helpers.len != 0) {
+        const supervisor_bytes = try copySidecarSupervisor(ctx, platform_paths.core_lib, bundle.exec_dir);
         const project = try std.Io.Dir.openDirAbsolute(ctx.io, ctx.project_root, .{});
         defer project.close(ctx.io);
         const resources = try std.Io.Dir.openDirAbsolute(ctx.io, bundle.resources_dir, .{ .follow_symlinks = false });
@@ -6832,7 +6849,8 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
         for (config.helpers, report.helper_bytes) |helper, bytes| {
             ctx.writeStdout("sidecar {s}: {d} bytes\n", .{ helper.name, bytes });
         }
-        ctx.writeStdout("sidecars including manifest (before signing): {d} bytes\n", .{report.total_bytes});
+        ctx.writeStdout("sidecar supervisor: {d} bytes\n", .{supervisor_bytes});
+        ctx.writeStdout("sidecars including supervisor and manifest (before signing): {d} bytes\n", .{report.total_bytes + supervisor_bytes});
     }
 
     const carrot_dir = try buildCarrotOutput(ctx, config, bundle);
@@ -13383,7 +13401,7 @@ test "watch signature tracks only selected custom sidecar files" {
     const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     try tmp.dir.createDirPath(io, "vendor");
     const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
-        \\{"build":{"bun":{"entrypoint":"src/index.ts"},"sidecars":{"worker":{"root":"vendor","binary":"worker","files":["data"]}}}}
+        \\{"build":{"bun":{"entrypoint":"src/index.ts"},"sidecars":{"worker":{"root":"vendor","binary":"worker.exe","files":["data"]}}}}
     , .{});
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
@@ -13393,7 +13411,7 @@ test "watch signature tracks only selected custom sidecar files" {
     const before = try watchSignature(&ctx, config);
     try tmp.dir.writeFile(io, .{ .sub_path = "vendor/other", .data = "ignored" });
     try std.testing.expectEqual(before, try watchSignature(&ctx, config));
-    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/worker", .data = "app" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/worker.exe", .data = "app" });
     const worker = try watchSignature(&ctx, config);
     try std.testing.expect(before != worker);
     try tmp.dir.writeFile(io, .{ .sub_path = "vendor/data", .data = "updated" });
