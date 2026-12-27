@@ -7599,7 +7599,14 @@ fn loadCottontailCapabilityManifest(
 
 fn cottontailCapabilityAppearsInSource(capability: *const CottontailCapability, source: []const u8) bool {
     for (capability.scan_needles) |needle| {
-        if (std.mem.indexOf(u8, source, needle) != null) return true;
+        var offset: usize = 0;
+        while (std.mem.indexOfPos(u8, source, offset, needle)) |index| {
+            offset = index + needle.len;
+            // All three SQL spellings are prefixes of SQLite spellings.
+            // Keep looking in case the bundle also uses SQL independently.
+            if (std.mem.eql(u8, capability.config_name, "sql") and std.mem.startsWith(u8, source[offset..], "ite")) continue;
+            return true;
+        }
     }
     return false;
 }
@@ -7669,6 +7676,19 @@ test "Cottontail capability names accept public and on-disk spellings" {
     try std.testing.expectEqualStrings("filesystem-router", cottontailCapabilityByName("filesystem-router").?.directory_name);
     try std.testing.expectEqualStrings("jsc-tools", cottontailCapabilityByName("jscTools").?.directory_name);
     try std.testing.expect(cottontailCapabilityByName("not-a-capability") == null);
+}
+
+test "Cottontail capability scan distinguishes SQL from SQLite" {
+    const sqlite = cottontailCapabilityByName("sqlite").?;
+    const sql = cottontailCapabilityByName("sql").?;
+    const sqlite_only = "import 'bun:sqlite'; Cottontail.sqlite.Database; Cottontail.bun.sqlite;";
+    try std.testing.expect(cottontailCapabilityAppearsInSource(sqlite, sqlite_only));
+    try std.testing.expect(!cottontailCapabilityAppearsInSource(sql, sqlite_only));
+    for (sql.scan_needles) |needle| {
+        const both = try std.mem.concat(std.testing.allocator, u8, &.{ sqlite_only, needle });
+        defer std.testing.allocator.free(both);
+        try std.testing.expect(cottontailCapabilityAppearsInSource(sql, both));
+    }
 }
 
 test "Cottontail capability scanner recognizes namespace and compatibility surfaces" {
