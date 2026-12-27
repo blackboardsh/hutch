@@ -6840,14 +6840,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     try copyBundledUninstallManager(ctx, bundle, platform_paths);
     try copyPath(ctx, platform_paths.launcher, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() }));
     if (main_process == .bun) {
-        const devkit = platform_paths.devkit orelse return error.ElectrobunDevkitNotResolved;
-        if (devkit.runtime.bun) |embedded_bun| {
-            try copyPath(ctx, embedded_bun, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, bunBinaryFileName() }));
-        } else {
-            const bun_toolchain = try resolveBundledBunToolchain(ctx, config.root, platform_paths);
-            defer bun_toolchain.close(ctx.io);
-            try copyPath(ctx, bun_toolchain.resolution.binary, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, bunBinaryFileName() }));
-        }
+        try copyBundledBun(ctx, config.root, platform_paths, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, bunBinaryFileName() }));
     }
     if (main_process == .cottontail) {
         const bundled = try resolveBundledCottontailBinary(ctx, config.build_env, platform_paths);
@@ -6959,6 +6952,188 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     } else {
         try runHook(ctx, config, "postBuild", null);
     }
+}
+
+fn copyBundledBun(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, executable: []const u8) !void {
+    const devkit = paths.devkit orelse return error.ElectrobunDevkitNotResolved;
+    if (devkit.runtime.bun) |embedded| return copyPath(ctx, embedded, executable);
+    const bun = try resolveBundledBunToolchain(ctx, root, paths);
+    defer bun.close(ctx.io);
+    try copyPath(ctx, bun.resolution.binary, executable);
+}
+
+// Run the helper's bundled module directly. Neither the app bootstrap nor
+// its launcher, window setup, updates or process lock belong in the helper.
+fn buildJavaScriptSidecarEntry(
+    ctx: *const Context,
+    config: CommandContext,
+    paths: PlatformPaths,
+    bundle: AppBundlePaths,
+    name: []const u8,
+    runtime: MainProcess,
+) ![]const u8 {
+    const source = try resolveMainEntrypoint(ctx, config.root, runtime);
+    const dir = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, "entry" });
+    try createOutputDirWithin(ctx, bundle.build_root, dir);
+    const output = try std.fs.path.join(ctx.allocator, &.{ dir, "index.js" });
+    try buildMainEntrypoint(ctx, config.root, paths, runtime, source, output);
+    // The v1 guest contract stages exactly one module. Do not publish a
+    // broken executable with missing chunks, linked maps or imported files.
+    var directory = try std.Io.Dir.openDirAbsolute(ctx.io, dir, .{ .iterate = true });
+    defer directory.close(ctx.io);
+    var it = directory.iterate();
+    while (try it.next(ctx.io)) |entry| {
+        if (entry.kind == .file and std.mem.eql(u8, entry.name, "index.js")) continue;
+        ctx.writeStderr("hutch electrobun: sidecar {s} emitted additional output {s}; bundle one file and use inline source maps\n", .{ name, entry.name });
+        return error.UnsupportedSidecarOutput;
+    }
+    if (!pathExists(ctx.io, output)) return error.BuiltMainNotFound;
+    return output;
+}
+
+fn buildBunSidecar(
+    ctx: *const Context,
+    config: CommandContext,
+    platform_paths: PlatformPaths,
+    bundle: AppBundlePaths,
+    name: []const u8,
+) !sidecars.Guest {
+    const entry = try buildJavaScriptSidecarEntry(ctx, config, platform_paths, bundle, name, .bun);
+    const binary = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, bunBinaryFileName() });
+    try copyBundledBun(ctx, config.root, platform_paths, binary);
+    return .{ .executable = binary, .entrypoint = entry };
+}
+
+fn buildCottontailSidecar(
+    ctx: *const Context,
+    config: CommandContext,
+    platform_paths: PlatformPaths,
+    bundle: AppBundlePaths,
+    name: []const u8,
+) !sidecars.Guest {
+    if (config.build_env != .dev) {
+        const build = getObjectField(config.root, "build") orelse return error.InvalidConfig;
+        if (getObjectFieldFromObject(build, "cottontail")) |options| {
+            if (options.get("bytecode")) |value| {
+                // Hutch does not yet have an app bytecode compiler. Never
+                // silently ship source for a requested obfuscated release.
+                if (value != .bool or value.bool) return error.UnsupportedSidecarBytecode;
+            }
+        }
+    }
+
+    const entry = try buildJavaScriptSidecarEntry(ctx, config, platform_paths, bundle, name, .cottontail);
+    const runtime = try resolveBundledCottontailBinary(ctx, config.build_env, platform_paths);
+    defer if (runtime.lease) |lease| lease.close(ctx.io);
+    const runtime_dir = std.fs.path.dirname(runtime.executable) orelse return error.InvalidCottontailRuntimeLayout;
+    const binary = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, cottontailBinaryFileName() });
+    const assets = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, "assets" });
+    var selected = try resolveCottontailCapabilityIds(ctx, config.root, entry, runtime_dir);
+    defer selected.deinit(ctx.allocator);
+    try copyPath(ctx, runtime.executable, binary);
+    try copyCottontailRuntimeAssets(ctx, assets, runtime_dir, selected.items);
+    return .{ .executable = binary, .entrypoint = entry, .assets = assets };
+}
+
+test "JavaScript sidecar isolates Cottontail capabilities and rejects unsupported release bytecode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    const ctx: Context = .{ .init = undefined, .io = io, .allocator = a, .environ_map = &env, .project_root = project, .self_exe_path = "" };
+    const json =
+        \\{"build":{"mainProcess":"cottontail","cottontail":{"capabilities":["archive"],"bytecode":"obfuscate"}}}
+    ;
+    const config: CommandContext = .{ .raw_json = json, .root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}), .build_env = .stable };
+    try std.testing.expectError(error.UnsupportedSidecarBytecode, buildCottontailSidecar(&ctx, config, std.mem.zeroes(PlatformPaths), std.mem.zeroes(AppBundlePaths), "indexer"));
+
+    try writeLocalCottontailTestComponents(tmp.dir, io);
+    for ([_][]const u8{ "archive", "sqlite", "ffi" }) |cap| {
+        const dir = try std.fs.path.join(a, &.{ "cottontail-stdlib", cap });
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "main.jsc" }), .data = cap });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "cottontail-stdlib/capabilities.json", .data =
+        \\{"schema":1,"capabilities":{"archive":{"requires":["compression"]},"compression":{"requires":[]},"sqlite":{"requires":[]},"ffi":{"requires":[]}}}
+    });
+    for ([_][]const u8{ "first", "second" }, 0..) |name, index| {
+        const entry = try std.fs.path.join(a, &.{ project, name });
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = if (index == 0) "import 'node:sqlite'" else "import 'bun:ffi'" });
+        const root = if (index == 0) config.root else try std.json.parseFromSliceLeaky(std.json.Value, a, "{}", .{});
+        var selected = try resolveCottontailCapabilityIds(&ctx, root, entry, project);
+        defer selected.deinit(a);
+        const assets = try std.fs.path.join(a, &.{ project, "output", name });
+        try copyCottontailRuntimeAssets(&ctx, assets, project, selected.items);
+        try std.testing.expect(pathExists(io, try std.fs.path.join(a, &.{ assets, "cottontail-core", "host-bootstrap.jsc" })));
+        for ([_][]const u8{ "archive", "compression", "sqlite", "ffi" }) |cap| {
+            const path = try std.fs.path.join(a, &.{ assets, "cottontail-stdlib", cap, "main.jsc" });
+            try std.testing.expectEqual(std.mem.eql(u8, cap, "ffi") == (index == 1), pathExists(io, path));
+        }
+    }
+}
+
+test "JavaScript sidecar builds and runs a headless entry with real runtimes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var env = try std.testing.environ.createMap(a);
+    const bun = env.get("HUTCH_TEST_SIDECAR_BUN") orelse return error.SkipZigTest;
+    const ct = env.get("HUTCH_TEST_SIDECAR_COTTONTAIL") orelse return error.SkipZigTest;
+    try env.put(bundled_cottontail_override_variable, ct);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const ctx: Context = .{
+        .init = undefined,
+        .io = io,
+        .allocator = a,
+        .environ_map = &env,
+        .project_root = project,
+        .self_exe_path = "",
+        .helper_runtime = .{ .kind = .bun, .executable = bun, .root = null, .local = true },
+    };
+    var paths = std.mem.zeroes(PlatformPaths);
+    paths.devkit = std.mem.zeroes(electrobun_devkit.Resolution);
+    paths.devkit.?.runtime.bun = bun;
+    paths.projection = std.mem.zeroes(electrobun_devkit.Projection);
+    try tmp.dir.writeFile(io, .{ .sub_path = "worker test.ts", .data = "const word: string = MESSAGE; console.log(word);" });
+    const json =
+        \\{"build":{"bun":{"entrypoint":"worker test.ts","define":{"MESSAGE":"\"Bun guest\""}},"cottontail":{"entrypoint":"worker test.ts","capabilities":["archive"],"define":{"MESSAGE":"\"CT guest\""}}}}
+    ;
+    const config: CommandContext = .{ .raw_json = json, .root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}), .build_env = .dev };
+    for ([_][]const u8{ "parser", "indexer" }, 0..) |name, index| {
+        var bundle = std.mem.zeroes(AppBundlePaths);
+        bundle.build_root = try std.fs.path.join(a, &.{ project, "work", name });
+        try createOutputDirWithin(&ctx, project, bundle.build_root);
+        const guest = if (index == 0)
+            try buildBunSidecar(&ctx, config, paths, bundle, name)
+        else
+            try buildCottontailSidecar(&ctx, config, paths, bundle, name);
+        const runtime_dir = guest.assets orelse bundle.build_root;
+        const executable = try std.fs.path.join(a, &.{ runtime_dir, std.fs.path.basename(guest.executable) });
+        if (guest.assets != null) {
+            try std.Io.Dir.cwd().rename(guest.executable, .cwd(), executable, io);
+            try std.testing.expect(pathExists(io, try std.fs.path.join(a, &.{ runtime_dir, "cottontail-stdlib", "compression", "main.jsc" })));
+            try std.testing.expect(!pathExists(io, try std.fs.path.join(a, &.{ runtime_dir, "cottontail-stdlib", "sqlite" })));
+        }
+        const result = try std.process.run(a, io, .{ .argv = &.{ executable, guest.entrypoint }, .cwd = .{ .path = project }, .environ_map = &env });
+        try std.testing.expectEqual(0, termExitCode(result.term));
+        try std.testing.expectEqualStrings(if (index == 0) "Bun guest" else "CT guest", std.mem.trim(u8, result.stdout, " \n\r"));
+    }
+
+    const maps_json =
+        \\{"build":{"bun":{"entrypoint":"worker test.ts","sourcemap":"external","define":{"MESSAGE":"42"}}}}
+    ;
+    const maps: CommandContext = .{ .raw_json = maps_json, .root = try std.json.parseFromSliceLeaky(std.json.Value, a, maps_json, .{}), .build_env = .dev };
+    var bundle = std.mem.zeroes(AppBundlePaths);
+    bundle.build_root = try std.fs.path.join(a, &.{ project, "work", "maps" });
+    try createOutputDirWithin(&ctx, project, bundle.build_root);
+    try std.testing.expectError(error.UnsupportedSidecarOutput, buildBunSidecar(&ctx, maps, paths, bundle, "maps"));
 }
 
 const CottontailCapability = struct {
@@ -7384,10 +7559,21 @@ fn installCottontailRuntimeCapabilities(
     defer if (runtime.lease) |lease| lease.close(ctx.io);
     const runtime_dir = std.fs.path.dirname(runtime.executable) orelse return error.InvalidCottontailRuntimeLayout;
 
-    var roots = try selectedCottontailCapabilities(ctx, config.root, bundled_main_path);
+    var selected = try resolveCottontailCapabilityIds(ctx, config.root, bundled_main_path, runtime_dir);
+    defer selected.deinit(ctx.allocator);
+    try installCottontailRuntimeAssets(ctx, bundle, runtime_dir, selected.items);
+}
+
+fn resolveCottontailCapabilityIds(
+    ctx: *const Context,
+    root: std.json.Value,
+    bundled_main_path: []const u8,
+    runtime_dir: []const u8,
+) !std.ArrayList([]const u8) {
+    var roots = try selectedCottontailCapabilities(ctx, root, bundled_main_path);
     defer roots.deinit(ctx.allocator);
     const manifest = try loadCottontailCapabilityManifest(ctx, runtime_dir);
-    var selected = if (manifest) |capabilities|
+    return if (manifest) |capabilities|
         expandCottontailCapabilityDependencies(ctx.allocator, roots.items, capabilities) catch |err| {
             ctx.writeStderr(
                 "hutch electrobun: could not resolve Cottontail capability dependencies: {s}\n",
@@ -7397,9 +7583,6 @@ fn installCottontailRuntimeCapabilities(
         }
     else
         try cottontailCapabilityRootIds(ctx.allocator, roots.items);
-    defer selected.deinit(ctx.allocator);
-
-    try installCottontailRuntimeAssets(ctx, bundle, runtime_dir, selected.items);
 }
 
 fn installCottontailRuntimeAssets(
@@ -7413,6 +7596,26 @@ fn installCottontailRuntimeAssets(
     // Preserve Cottontail's executable-relative lookup through directory links;
     // the signer still finds and signs native capability libraries in Resources.
     const asset_root = if (builtin.os.tag == .macos) bundle.resources_dir else bundle.exec_dir;
+    try copyCottontailRuntimeAssets(ctx, asset_root, runtime_dir, selected);
+    if (builtin.os.tag == .macos) {
+        for ([_][]const u8{ "cottontail-core", "cottontail-stdlib" }) |name| {
+            if (!pathExists(ctx.io, try std.fs.path.join(ctx.allocator, &.{ asset_root, name }))) continue;
+            try std.Io.Dir.cwd().symLink(
+                ctx.io,
+                try std.mem.concat(ctx.allocator, u8, &.{ "../Resources/", name }),
+                try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, name }),
+                .{ .is_directory = true },
+            );
+        }
+    }
+}
+
+fn copyCottontailRuntimeAssets(
+    ctx: *const Context,
+    asset_root: []const u8,
+    runtime_dir: []const u8,
+    selected: []const []const u8,
+) !void {
     try copyPath(
         ctx,
         try std.fs.path.join(ctx.allocator, &.{ runtime_dir, "cottontail-core" }),
@@ -7425,17 +7628,6 @@ fn installCottontailRuntimeAssets(
             try std.fs.path.join(ctx.allocator, &.{ runtime_dir, "cottontail-stdlib", capability }),
             try std.fs.path.join(ctx.allocator, &.{ asset_root, "cottontail-stdlib", capability }),
         );
-    }
-    if (builtin.os.tag == .macos) {
-        for ([_][]const u8{ "cottontail-core", "cottontail-stdlib" }) |name| {
-            if (!pathExists(ctx.io, try std.fs.path.join(ctx.allocator, &.{ asset_root, name }))) continue;
-            try std.Io.Dir.cwd().symLink(
-                ctx.io,
-                try std.mem.concat(ctx.allocator, u8, &.{ "../Resources/", name }),
-                try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, name }),
-                .{ .is_directory = true },
-            );
-        }
     }
 }
 
