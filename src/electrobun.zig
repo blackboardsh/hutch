@@ -179,6 +179,7 @@ const PlatformPaths = struct {
 const BundledRuntimeProvenance = struct {
     electrobun_version: []const u8,
     bun_runtime_version: []const u8,
+    supports_sidecar_owner: bool = false,
     /// The app-runtime Cottontail pinned by Electrobun, or "local" when the
     /// explicit local-runtime override is enabled. This is separate from the
     /// Cottontail paired with Hutch for build-time work.
@@ -11552,11 +11553,19 @@ fn bundledRuntimeMetadataJson(
         }
     }
 
-    return std.json.Stringify.valueAlloc(
-        ctx.allocator,
-        std.json.Value{ .object = metadata },
-        .{},
-    );
+    // Keep legacy kits and apps without helpers on the original launch path.
+    // The protocol needs both the launcher and the supervisor from this kit.
+    if (config.helpers.len != 0 and provenance.supports_sidecar_owner) {
+        try metadata.put(ctx.allocator, "sidecarOwnerVersion", .{ .integer = 1 });
+        const paired = try std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = metadata }, .{});
+        // Never make a previously readable build.json exceed the launcher's
+        // limit and silently change the executable selected at startup.
+        if (paired.len <= 10 * 1024) return paired;
+        ctx.allocator.free(paired);
+        _ = metadata.swapRemove("sidecarOwnerVersion");
+        ctx.writeStderr("hutch electrobun: build.json exceeds the paired launcher metadata limit, keeping legacy sidecar ownership\n", .{});
+    }
+    return std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = metadata }, .{});
 }
 
 fn writeBundledRuntimeMetadata(
@@ -11575,6 +11584,7 @@ fn writeBundledRuntimeMetadata(
         null;
     const build_json = try bundledRuntimeMetadataJson(ctx, config, .{
         .electrobun_version = devkit.version,
+        .supports_sidecar_owner = devkit.supports_sidecar_owner,
         .bun_runtime_version = if (devkit.runtime.bun != null)
             devkit.toolchains.bun
         else
@@ -11657,6 +11667,48 @@ test "bundled Cottontail metadata distinguishes explicit local mode from build-t
             try std.testing.expectEqualStrings("0.7.0-canary.6", getStringFieldFromObject(metadata.object.get("runtimeVersions").?.object, "cottontail").?);
         }
     }
+}
+
+test "bundled runtime metadata pairs only helper apps built with a supporting launcher" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    const ctx = Context{
+        .init = undefined,
+        .io = t.io,
+        .allocator = a,
+        .environ_map = &env,
+        .self_exe_path = "",
+        .cottontail_home = "",
+        .cottontail_binary = "",
+        .project_root = "",
+    };
+    const config_json =
+        \\{"build":{"mainProcess":"spark","sidecars":{"converter":{"binary":"convert.exe"}}}}
+    ;
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, config_json, .{});
+    const helpers = try resolveSidecars(&ctx, root);
+    try t.expectEqual(@as(usize, 1), helpers.len);
+    var config = CommandContext{ .root = root, .raw_json = config_json, .build_env = .dev };
+    var kit = BundledRuntimeProvenance{ .electrobun_version = "2.0.0", .bun_runtime_version = "1.4.0" };
+    const original = try bundledRuntimeMetadataJson(&ctx, config, kit);
+    kit.supports_sidecar_owner = true;
+    try t.expectEqualStrings(original, try bundledRuntimeMetadataJson(&ctx, config, kit));
+    config.helpers = helpers;
+    const paired = try std.json.parseFromSliceLeaky(std.json.Value, a, try bundledRuntimeMetadataJson(&ctx, config, kit), .{});
+    try t.expectEqual(@as(i64, 1), paired.object.get("sidecarOwnerVersion").?.integer);
+    kit.supports_sidecar_owner = false;
+    try t.expectEqualStrings(original, try bundledRuntimeMetadataJson(&ctx, config, kit));
+    kit.supports_sidecar_owner = true;
+    var large: std.json.ObjectMap = .empty;
+    const payload: [10240]u8 = @splat('a');
+    try large.put(a, "payload", .{ .string = &payload });
+    try config.root.object.put(a, "runtime", .{ .object = large });
+    const legacy = try std.json.parseFromSliceLeaky(std.json.Value, a, try bundledRuntimeMetadataJson(&ctx, config, kit), .{});
+    try t.expect(legacy.object.get("sidecarOwnerVersion") == null);
+    try t.expectEqualStrings("spark", legacy.object.get("mainProcess").?.string);
 }
 
 test "bundled runtime metadata carries resolved provenance and CEF debugging policy inputs" {

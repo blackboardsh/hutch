@@ -112,6 +112,8 @@ pub const SdkPaths = struct {
 
 pub const Resolution = struct {
     target: Target = .{},
+    /// Only advertise a paired launcher when this exact kit declares support.
+    supports_sidecar_owner: bool = false,
     root: []const u8,
     version: []const u8,
     source_manifest_sha256: []const u8,
@@ -307,6 +309,10 @@ pub fn loadFor(
     return .{
         .root = core_root,
         .target = build_target,
+        .supports_sidecar_owner = if (root.get("sidecarOwnerVersion")) |value|
+            builtin.os.tag != .windows and value == .integer and value.integer == 1
+        else
+            false,
         .version = manifest_version,
         .source_manifest_sha256 = try allocator.dupe(u8, &manifest_digest_hex),
         .toolchains = toolchain_versions,
@@ -1327,6 +1333,25 @@ test "Electrobun 2.0.1-beta.18 schema-1 devkit preserves its embedded Bun runtim
         error.InvalidElectrobunRuntimeVersion,
         load(io, allocator, root, version),
     );
+}
+
+test "only the supported POSIX sidecar owner protocol enables launcher ownership" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const version = "2.0.0";
+    const root = try createTestDevkit(t.io, a, &tmp, version);
+    try t.expect(!(try load(t.io, a, root, version)).supports_sidecar_owner);
+    const source = try testManifestSource(a, version);
+    for ([_][]const u8{ "1", "2", "\"1\"", "null" }, 0..) |token, i| {
+        const bytes = try std.fmt.allocPrint(a, "{{\"sidecarOwnerVersion\":{s},{s}", .{ token, source[1..] });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = manifest_file_name, .data = bytes });
+        const kit = try load(t.io, a, root, version);
+        try t.expectEqual(i == 0 and builtin.os.tag != .windows, kit.supports_sidecar_owner);
+    }
 }
 
 test "v2 devkit requires an exact bun toolchain default" {
