@@ -7038,7 +7038,7 @@ fn copySparkResources(ctx: *const Context, source: []const u8, view: ?[]const u8
     }
 }
 
-fn buildSidecar(ctx: *const Context, plan: sidecars.Plan, build_env: BuildEnvironment, paths: PlatformPaths, bundle: AppBundlePaths) !sidecars.Artifact {
+fn buildSidecar(ctx: *const Context, plan: sidecars.Plan, build_env: BuildEnvironment, paths: PlatformPaths, bundle: AppBundlePaths, shared_bun: *?[]const u8) !sidecars.Artifact {
     const config = CommandContext{ .raw_json = "", .root = plan.config, .build_env = build_env };
     const output = try std.fs.path.join(ctx.allocator, &.{ try ensureCliTempDir(ctx), "sidecars", plan.name });
     try recreateDirWithin(ctx, ctx.project_root, output);
@@ -7050,7 +7050,7 @@ fn buildSidecar(ctx: *const Context, plan: sidecars.Plan, build_env: BuildEnviro
         .rust => .{ .native = try buildRustSidecar(ctx, config, paths, local, plan.name) },
         .zig => .{ .native = try buildZigSidecar(ctx, config, paths, local, plan.name) },
         .odin => .{ .native = try buildOdinSidecar(ctx, config, paths, local, plan.name) },
-        .bun => .{ .guest = try buildBunSidecar(ctx, config, paths, local, plan.name) },
+        .bun => .{ .guest = try buildBunSidecar(ctx, config, paths, local, plan.name, shared_bun) },
         .cottontail => .{ .guest = try buildCottontailSidecar(ctx, config, paths, local, plan.name) },
         .spark => .{ .guest = try buildSparkSidecar(ctx, config, paths, local, plan.name) },
     };
@@ -7060,6 +7060,9 @@ fn stageSidecars(ctx: *const Context, config: CommandContext, paths: PlatformPat
     const plans = try ctx.allocator.dupe(sidecars.Plan, config.helpers);
     var cleanup: std.ArrayList(Context) = .empty;
     defer for (cleanup.items) |*job| cleanupCliTempDir(job);
+    // The devkit pins one Bun per target. Sidecars cannot override that pin.
+    // Keep the first private copy alive until all helpers have been staged.
+    var shared_bun: ?[]const u8 = null;
     for (plans) |*plan| {
         if (plan.runtime == .binary) continue;
         const root = try sidecars.childDir(ctx.io, project, plan.root);
@@ -7067,7 +7070,7 @@ fn stageSidecars(ctx: *const Context, config: CommandContext, paths: PlatformPat
         var child = ctx.*;
         child.project_root = try root.realPathFileAlloc(ctx.io, ".", ctx.allocator);
         if (!std.mem.eql(u8, child.project_root, ctx.project_root)) try cleanup.append(ctx.allocator, child);
-        plan.artifact = buildSidecar(&child, plan.*, config.build_env, paths, bundle) catch |err| {
+        plan.artifact = buildSidecar(&child, plan.*, config.build_env, paths, bundle, &shared_bun) catch |err| {
             ctx.writeStderr("hutch electrobun: sidecar {s} ({t}) failed: {t}\n", .{ plan.name, plan.runtime, err });
             return err;
         };
@@ -7268,10 +7271,13 @@ fn buildBunSidecar(
     platform_paths: PlatformPaths,
     bundle: AppBundlePaths,
     name: []const u8,
+    shared_bun: *?[]const u8,
 ) !sidecars.Guest {
     const entry = try buildJavaScriptSidecarEntry(ctx, config, platform_paths, bundle, name, .bun);
+    if (shared_bun.*) |binary| return .{ .executable = binary, .entrypoint = entry };
     const binary = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, bunBinaryFileName() });
     try copyBundledBun(ctx, config.root, platform_paths, binary);
+    shared_bun.* = binary;
     return .{ .executable = binary, .entrypoint = entry };
 }
 
@@ -7377,15 +7383,20 @@ test "JavaScript sidecar builds and runs a headless entry with real runtimes" {
         \\{"build":{"bun":{"entrypoint":"worker test.ts","define":{"MESSAGE":"\"Bun guest\""}},"cottontail":{"entrypoint":"worker test.ts","capabilities":["archive"],"define":{"MESSAGE":"\"CT guest\""}}}}
     ;
     const config: CommandContext = .{ .raw_json = json, .root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}), .build_env = .dev };
-    for ([_][]const u8{ "parser", "indexer" }, 0..) |name, index| {
+    var shared_bun: ?[]const u8 = null;
+    for ([_][]const u8{ "parser", "indexer", "second-bun" }, 0..) |name, index| {
         var bundle = std.mem.zeroes(AppBundlePaths);
         bundle.build_root = try std.fs.path.join(a, &.{ project, "work", name });
         try createOutputDirWithin(&ctx, project, bundle.build_root);
-        const guest = if (index == 0)
-            try buildBunSidecar(&ctx, config, paths, bundle, name)
+        const guest = if (index == 1)
+            try buildCottontailSidecar(&ctx, config, paths, bundle, name)
         else
-            try buildCottontailSidecar(&ctx, config, paths, bundle, name);
-        const runtime_dir = guest.assets orelse bundle.build_root;
+            try buildBunSidecar(&ctx, config, paths, bundle, name, &shared_bun);
+        if (index == 2) {
+            try std.testing.expectEqualStrings(shared_bun.?, guest.executable);
+            try std.testing.expect(!pathExists(io, try std.fs.path.join(a, &.{ bundle.build_root, bunBinaryFileName() })));
+        }
+        const runtime_dir = guest.assets orelse dirnameOrSelf(guest.executable);
         const executable = try std.fs.path.join(a, &.{ runtime_dir, std.fs.path.basename(guest.executable) });
         if (guest.assets != null) {
             try std.Io.Dir.cwd().rename(guest.executable, .cwd(), executable, io);
@@ -7394,7 +7405,7 @@ test "JavaScript sidecar builds and runs a headless entry with real runtimes" {
         }
         const result = try std.process.run(a, io, .{ .argv = &.{ executable, guest.entrypoint }, .cwd = .{ .path = project }, .environ_map = &env });
         try std.testing.expectEqual(0, termExitCode(result.term));
-        try std.testing.expectEqualStrings(if (index == 0) "Bun guest" else "CT guest", std.mem.trim(u8, result.stdout, " \n\r"));
+        try std.testing.expectEqualStrings(if (index == 1) "CT guest" else "Bun guest", std.mem.trim(u8, result.stdout, " \n\r"));
     }
 
     const maps_json =
@@ -7404,7 +7415,7 @@ test "JavaScript sidecar builds and runs a headless entry with real runtimes" {
     var bundle = std.mem.zeroes(AppBundlePaths);
     bundle.build_root = try std.fs.path.join(a, &.{ project, "work", "maps" });
     try createOutputDirWithin(&ctx, project, bundle.build_root);
-    try std.testing.expectError(error.UnsupportedSidecarOutput, buildBunSidecar(&ctx, maps, paths, bundle, "maps"));
+    try std.testing.expectError(error.UnsupportedSidecarOutput, buildBunSidecar(&ctx, maps, paths, bundle, "maps", &shared_bun));
 }
 
 const CottontailCapability = struct {
