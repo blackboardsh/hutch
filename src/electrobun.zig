@@ -2987,6 +2987,54 @@ const SigningTarget = struct {
     }
 };
 
+// Only a staged JS engine may use a JIT. Never propagate unrelated app
+// entitlements to helpers, including their companion executables.
+fn isJavaScriptHelper(helpers: []const sidecars.Plan, path: []const u8) bool {
+    const root = "Contents/Resources/sidecars/_runtimes/";
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    const leaf = path[root.len..];
+    for (helpers) |plan| switch (plan.runtime) {
+        .bun => if (std.mem.eql(u8, leaf, "bun")) return true,
+        .cottontail => {
+            const prefix = "cottontail-";
+            const suffix = "/cottontail";
+            if (leaf.len == prefix.len + plan.name.len + suffix.len and std.mem.startsWith(u8, leaf, prefix) and
+                std.mem.endsWith(u8, leaf, suffix) and std.mem.eql(u8, leaf[prefix.len..][0..plan.name.len], plan.name)) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+fn engineEntitlements(ctx: *const Context, config: CommandContext, app_file: []const u8) !?[]const u8 {
+    const platform = platformBuildObject(config.root) orelse return null;
+    const app = getObjectFieldFromObject(platform, "entitlements") orelse return null;
+    const key = "com.apple.security.cs.allow-jit";
+    if (!getBoolFieldFromObject(app, key)) return null;
+    var rights: std.json.ObjectMap = .empty;
+    defer rights.deinit(ctx.allocator);
+    try rights.put(ctx.allocator, key, .{ .bool = true });
+    const contents = try entitlementsPlist(ctx.allocator, rights);
+    defer ctx.allocator.free(contents);
+    const path = try std.mem.concat(ctx.allocator, u8, &.{ app_file, ".helper.plist" });
+    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = contents });
+    return path;
+}
+
+test "only declared JavaScript engines can receive the JIT entitlement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"worker":{"mainProcess":"bun","bun":{"entrypoint":"worker.ts"}}}
+    , .{});
+    const plans = try sidecars.resolve(a, .{ .arch = .x86_64 }, config);
+    try std.testing.expect(isJavaScriptHelper(plans, "Contents/Resources/sidecars/_runtimes/bun"));
+    try std.testing.expect(!isJavaScriptHelper(plans, "Contents/Resources/sidecars/worker/bun"));
+    try std.testing.expect(!isJavaScriptHelper(plans, "Contents/Resources/sidecars/_runtimes/cottontail-worker/cottontail"));
+    try std.testing.expect(!isJavaScriptHelper(plans, "Contents/Resources/sidecars/_runtimes/spark"));
+}
+
 fn codesignBundle(
     ctx: *const Context,
     config: CommandContext,
@@ -3054,6 +3102,11 @@ fn codesignBundle(
     }
 
     ctx.writeStdout("code signing app bundle...\n", .{});
+    var engine_rights: ?[]const u8 = null;
+    defer if (engine_rights) |path| {
+        std.Io.Dir.cwd().deleteFile(ctx.io, path) catch {};
+        ctx.allocator.free(path);
+    };
     for (binaries.items) |target| {
         if (target.is_macho) {
             const canonical = try std.Io.Dir.cwd().realPathFileAlloc(ctx.io, target.path, ctx.allocator);
@@ -3064,7 +3117,10 @@ fn codesignBundle(
             ctx,
             developer_id,
             target.path,
-            if (target.is_macho and machOUsesEntitlements(target.relative_path) and !isCustomSidecar(config, target.relative_path)) entitlements_path else null,
+            if (target.is_macho and isJavaScriptHelper(config.helpers, target.relative_path)) blk: {
+                if (engine_rights == null) engine_rights = try engineEntitlements(ctx, config, entitlements_path);
+                break :blk engine_rights;
+            } else if (target.is_macho and machOUsesEntitlements(target.relative_path) and !isCustomSidecar(config, target.relative_path)) entitlements_path else null,
             true,
         );
     }
