@@ -3035,6 +3035,50 @@ test "only declared JavaScript engines can receive the JIT entitlement" {
     try std.testing.expect(!isJavaScriptHelper(plans, "Contents/Resources/sidecars/_runtimes/spark"));
 }
 
+// Intel linkers can leave the runtime and libraries unsigned. They are
+// nested code in Contents/MacOS and must be signed before sealing the app.
+// Only touch the staged copies. Keep existing identities and entitlements
+// and leave the principal executable for the final post-hook bundle seal.
+fn signSparkDevRuntime(ctx: *const Context, exec_dir: []const u8) !void {
+    var dir = try std.Io.Dir.openDirAbsolute(ctx.io, exec_dir, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(ctx.io);
+    var probe: std.ArrayList([]const u8) = .empty;
+    defer probe.deinit(ctx.allocator);
+    try probe.appendSlice(ctx.allocator, &.{ "/usr/bin/codesign", "--display" });
+    defer for (probe.items[2..]) |path| ctx.allocator.free(path);
+    var files = dir.iterate();
+    while (try files.next(ctx.io)) |entry| {
+        if (entry.kind != .file or std.mem.eql(u8, entry.name, launcherFileName())) continue;
+        const path = try std.fs.path.join(ctx.allocator, &.{ exec_dir, entry.name });
+        errdefer ctx.allocator.free(path);
+        if (try isMachOFile(ctx, path)) {
+            try probe.append(ctx.allocator, path);
+        } else ctx.allocator.free(path);
+    }
+    // One probe on normal linker-signed builds. Collect paths before
+    // codesign replaces any files in the directory being enumerated.
+    if (probe.items.len == 2 or try hasMacSignatures(ctx, probe.items)) return;
+    for (probe.items[2..]) |path| try signUnsignedSparkFile(ctx, path);
+}
+
+fn signUnsignedSparkFile(ctx: *const Context, path: []const u8) !void {
+    if (try hasMacSignatures(ctx, &.{ "/usr/bin/codesign", "--display", path })) return;
+    // No --force here. A malformed existing signature must fail closed.
+    try runReleaseCommand(ctx, &.{ "/usr/bin/codesign", "--sign", "-", path }, ctx.project_root, null);
+}
+
+fn hasMacSignatures(ctx: *const Context, argv: []const []const u8) !bool {
+    var child = try std.process.spawn(ctx.io, .{
+        .argv = argv,
+        .environ_map = ctx.environ_map,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(ctx.io);
+    return termExitCode(try child.wait(ctx.io)) == 0;
+}
+
 fn codesignBundle(
     ctx: *const Context,
     config: CommandContext,
@@ -3276,6 +3320,30 @@ test "macOS signing seals nested code and Cottontail resources through update ar
         "-dynamiclib",    "library.c", "-o",                   "unsigned-library",
     });
     try fixture.expectUnsigned("unsigned-library");
+
+    // Use real unsigned Intel artifacts even when running on Apple Silicon.
+    const dev = "Spark dev 雪.app";
+    const bin = dev ++ "/Contents/MacOS";
+    try fixture.plist(dev ++ "/Contents/Info.plist", "dev", "APPL", "launcher");
+    try fixture.copy("unsigned-main", bin ++ "/launcher");
+    try fixture.copy("unsigned-main", bin ++ "/spark");
+    try fixture.copy("unsigned-library", bin ++ "/libasar.dylib");
+    try fixture.copy("unsigned-library", bin ++ "/presigned.dylib");
+    const worker = dev ++ "/Contents/Resources/sidecars/_runtimes/spark";
+    try fixture.copy("unsigned-main", worker);
+    const presigned = try fixture.path(bin ++ "/presigned.dylib");
+    _ = try fixture.command(&.{ "/usr/bin/codesign", "--sign", "-", "--identifier", "original.test", presigned });
+    const before = try tmp.dir.readFileAlloc(io, bin ++ "/presigned.dylib", allocator, .limited(1024 * 1024));
+    try signSparkDevRuntime(&ctx, try fixture.path(bin));
+    try signSparkDevRuntime(&ctx, try fixture.path(bin));
+    try fixture.expectUnsigned(worker);
+    try signUnsignedSparkFile(&ctx, try fixture.path(worker));
+    try fixture.expectUnsigned(bin ++ "/launcher");
+    try fixture.expectUnsigned("unsigned-library");
+    try std.testing.expectEqualSlices(u8, before, try tmp.dir.readFileAlloc(io, bin ++ "/presigned.dylib", allocator, .limited(1024 * 1024)));
+    _ = try fixture.command(&.{ "/usr/bin/codesign", "--force", "--sign", "-", try fixture.path(dev) });
+    _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", try fixture.path(dev) });
+    _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--strict", try fixture.path(worker) });
 
     const app = "Signing Regression.app";
     const helper = app ++ "/Contents/Frameworks/Helper.app";
@@ -7215,8 +7283,20 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
         }
         ctx.writeStdout("sidecar supervisor: {d} bytes\n", .{supervisor_bytes});
         ctx.writeStdout("sidecars including supervisor and manifest (before signing): {d} bytes\n", .{report.total_bytes + supervisor_bytes});
+        if (builtin.os.tag == .macos and config.build_env == .dev) {
+            // The app seal treats Resources as data. It does not make an
+            // unsigned worker executable on Apple Silicon.
+            if (report.spark_worker) |worker| {
+                const path = try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "sidecars", worker });
+                defer ctx.allocator.free(path);
+                try signUnsignedSparkFile(ctx, path);
+            }
+        }
     }
 
+    if (builtin.os.tag == .macos and config.build_env == .dev and (main_process == .spark or main_process == .hop)) {
+        try signSparkDevRuntime(ctx, bundle.exec_dir);
+    }
     const carrot_dir = try buildCarrotOutput(ctx, config, bundle);
     if (carrot_dir) |dir| {
         var extra_env = std.process.Environ.Map.init(ctx.allocator);

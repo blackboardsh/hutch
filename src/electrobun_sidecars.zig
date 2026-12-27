@@ -335,7 +335,12 @@ fn sameRuntime(io: std.Io, a: String, b: String) !bool {
     return true;
 }
 
-pub const Report = struct { helper_bytes: []const u64 = &.{}, total_bytes: u64 = 0 };
+pub const Report = struct {
+    helper_bytes: []const u64 = &.{},
+    total_bytes: u64 = 0,
+    // Relative to the staged sidecars directory, shared by all Spark guests.
+    spark_worker: ?String = null,
+};
 
 pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, resources: Dir, plans: []const Plan) !Report {
     if (plans.len == 0) return .{};
@@ -343,6 +348,7 @@ pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, res
     try resources.createDir(io, temp, .default_dir);
     errdefer resources.deleteTree(io, temp) catch {};
     var manifest: Manifest = .{ .target = try targetName(allocator, target) };
+    var spark_worker: ?String = null;
     const sizes = try allocator.alloc(u64, plans.len);
     var total: u64 = 0;
     {
@@ -367,6 +373,7 @@ pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, res
                     const group = if (plan.runtime == .cottontail) try std.fmt.allocPrint(allocator, "_runtimes/cottontail-{s}", .{plan.name}) else "_runtimes";
                     const filename = try std.mem.concat(allocator, u8, &.{ @tagName(plan.runtime), if (builtin.os.tag == .windows) ".exe" else "" });
                     entry.executable = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ group, filename });
+                    if (plan.runtime == .spark) spark_worker = entry.executable;
                     const cached = try shared.map.getOrPut(allocator, entry.executable);
                     if (cached.found_existing) {
                         if (guest.assets != null or !try sameRuntime(io, cached.value_ptr.*, guest.executable)) return error.ConflictingSidecarRuntime;
@@ -394,7 +401,7 @@ pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, res
         total += json.len + 1;
     }
     try resources.renamePreserve(temp, resources, "sidecars", io);
-    return .{ .helper_bytes = sizes, .total_bytes = total };
+    return .{ .helper_bytes = sizes, .total_bytes = total, .spark_worker = spark_worker };
 }
 
 test "custom helper staging reads the current architecture and preserves the launch contract" {
@@ -561,6 +568,7 @@ test "source adapters share compatible runtimes, stage native outputs and isolat
     try std.testing.expectEqualStrings(manifest.sidecars.map.get("one").?.executable, manifest.sidecars.map.get("two").?.executable);
     try std.testing.expectEqualStrings("two/index.js", manifest.sidecars.map.get("two").?.entrypoint.?);
     try std.testing.expectEqualStrings("four/main.wasm", manifest.sidecars.map.get("four").?.entrypoint.?);
+    try std.testing.expectEqualStrings(manifest.sidecars.map.get("four").?.executable, report.spark_worker.?);
     try std.testing.expectEqualStrings("zig", manifest.sidecars.map.get("native").?.runtime);
     try std.testing.expectEqualStrings("assets", try dir.readFileAlloc(io, "sidecars/_runtimes/cottontail-three/cottontail-core/data", a, .limited(8)));
     try std.testing.expect(!try sameRuntime(io, copy, entry));
