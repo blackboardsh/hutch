@@ -135,6 +135,8 @@ fn sourceConfig(allocator: Allocator, runtime: Runtime, raw: Value) !Value {
         } else return error.UnknownSidecarOption;
         if (eq(key, "entrypoint") or eq(key, "manifest")) _ = try projectPath(v);
         if (eq(key, "version") and (v != .string or v.string.len == 0)) return error.InvalidSidecarVersion;
+        // Reject desktop-only AOT before resolving the worker's toolchains.
+        if (runtime == .spark and eq(key, "optimize") and (v != .string or !eq(v.string, "releaseSmall"))) return error.InvalidSparkSidecarOptions;
     }
     var build: std.json.ObjectMap = .empty;
     try build.put(allocator, "mainProcess", .{ .string = @tagName(runtime) });
@@ -495,6 +497,16 @@ test "empty, malformed and linked payloads leave no partial staging files" {
     }
     try std.testing.expectError(error.FileNotFound, dir.statFile(io, ".hutch-sidecars", .{}));
     try std.testing.expectError(error.FileNotFound, dir.statFile(io, "sidecars", .{}));
+}
+
+test "headless Spark workers reject native desktop optimization at config resolution" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"worker":{"mainProcess":"spark","spark":{"optimize":"releaseFast"}}}
+    , .{});
+    try std.testing.expectError(error.InvalidSparkSidecarOptions, resolve(a, .native(), raw));
 }
 
 test "source adapters share compatible runtimes, stage native outputs and isolate guest assets" {
