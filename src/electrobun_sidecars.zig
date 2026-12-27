@@ -1,0 +1,381 @@
+// Custom executable adapter for Electrobun's sidecars.json v1 contract.
+// Configuration and manifest values borrow the command arena.
+const std = @import("std");
+const builtin = @import("builtin");
+const Target = @import("electrobun_target.zig").Target;
+const Allocator = std.mem.Allocator;
+const Dir = std.Io.Dir;
+const Value = std.json.Value;
+const String = []const u8;
+fn eq(a: String, b: String) bool {
+    return std.mem.eql(u8, a, b);
+}
+const Launch = struct { allowArgs: bool = false, env: []const String = &.{} };
+pub const Plan = struct {
+    name: String,
+    root: String,
+    binary: String,
+    files: []const String,
+    launch: Launch,
+};
+const Entry = struct { runtime: String = "binary", executable: String, launch: Launch };
+const Manifest = struct {
+    schemaVersion: u32 = 1,
+    target: String,
+    sidecars: std.json.ArrayHashMap(Entry) = .{},
+};
+
+fn reserved(part: String) bool {
+    const stem = part[0 .. std.mem.indexOfScalar(u8, part, '.') orelse part.len];
+    for ([_]String{ "con", "prn", "aux", "nul" }) |device| {
+        if (std.ascii.eqlIgnoreCase(device, stem)) return true;
+    }
+    if (stem.len < 4 or (!std.ascii.eqlIgnoreCase(stem[0..3], "com") and !std.ascii.eqlIgnoreCase(stem[0..3], "lpt"))) return false;
+    return (stem.len == 4 and stem[3] >= '1' and stem[3] <= '9') or
+        eq(stem[3..], "¹") or eq(stem[3..], "²") or eq(stem[3..], "³");
+}
+
+fn validateName(name: String) !void {
+    if (name.len == 0 or !std.ascii.isAlphanumeric(name[0]) or reserved(name)) return error.InvalidSidecarName;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return error.InvalidSidecarName;
+    }
+}
+
+fn projectPath(value: Value) !String {
+    if (value != .string) return error.InvalidSidecarPath;
+    const path = if (std.mem.startsWith(u8, value.string, "./")) value.string[2..] else value.string;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or reserved(part) or part[part.len - 1] == '.' or part[part.len - 1] == ' ')
+            return error.InvalidSidecarPath;
+        for (part) |c| {
+            if (c < 32 or std.mem.indexOfScalar(u8, "<>:\"\\|?*", c) != null) return error.InvalidSidecarPath;
+        }
+    }
+    return path;
+}
+
+fn targetName(allocator: Allocator, target: Target) !String {
+    // Sidecar target keys follow the app config ("win", not the release index's "windows").
+    return std.fmt.allocPrint(allocator, "{s}-{s}", .{ target.osName(), target.archName() });
+}
+
+fn binaryFor(binary: Value, selected: String) !String {
+    if (binary == .string) return projectPath(binary);
+    if (binary != .object) return error.InvalidSidecarBinary;
+    var it = binary.object.iterator();
+    var path: ?String = null;
+    while (it.next()) |item| {
+        const key = item.key_ptr.*;
+        for ([_]String{ "macos-x64", "macos-arm64", "win-x64", "win-arm64", "linux-x64", "linux-arm64" }) |valid| {
+            if (eq(key, valid)) break;
+        } else return error.InvalidSidecarTarget;
+        const candidate = try projectPath(item.value_ptr.*);
+        if (eq(key, selected)) path = candidate;
+    }
+    return path orelse error.MissingSidecarTarget;
+}
+
+fn unique(items: []const String, value: String) !void {
+    for (items) |item| {
+        if (std.ascii.eqlIgnoreCase(item, value)) return error.DuplicateSidecarValue;
+    }
+}
+
+fn stringList(allocator: Allocator, value: ?Value, comptime env: bool) ![]const String {
+    const list = value orelse return &.{};
+    if (list != .array) return error.InvalidSidecarList;
+    const result = try allocator.alloc(String, list.array.items.len);
+    for (list.array.items, 0..) |item, i| {
+        if (env) {
+            if (item != .string or item.string.len == 0 or std.ascii.isDigit(item.string[0])) return error.InvalidSidecarEnvironment;
+            for (item.string) |c| {
+                if (c != '_' and !std.ascii.isAlphanumeric(c)) return error.InvalidSidecarEnvironment;
+            }
+            result[i] = item.string;
+        } else result[i] = try projectPath(item);
+        try unique(result[0..i], result[i]);
+    }
+    return result;
+}
+
+fn policy(allocator: Allocator, value: ?Value) !Launch {
+    const raw = value orelse return .{};
+    if (raw != .object) return error.InvalidSidecarLaunch;
+    for (raw.object.keys()) |key| {
+        if (!eq(key, "allowArgs") and !eq(key, "env")) return error.InvalidSidecarLaunch;
+    }
+    const args = raw.object.get("allowArgs") orelse Value{ .bool = false };
+    if (args != .bool) return error.InvalidSidecarLaunch;
+    return .{ .allowArgs = args.bool, .env = try stringList(allocator, raw.object.get("env"), true) };
+}
+
+pub fn resolve(allocator: Allocator, target: Target, value: ?Value) ![]const Plan {
+    const raw = value orelse return &.{};
+    if (raw != .object) return error.InvalidSidecars;
+    if (raw.object.count() == 0) return &.{};
+    const selected = try targetName(allocator, target);
+    const plans = try allocator.alloc(Plan, raw.object.count());
+    for (raw.object.keys(), raw.object.values(), 0..) |name, entry, i| {
+        try validateName(name);
+        try unique(raw.object.keys()[0..i], name);
+        if (entry != .object) return error.InvalidSidecar;
+        const obj = entry.object;
+        if (obj.contains("mainProcess")) return error.UnsupportedSourceSidecar;
+        for (obj.keys()) |key| {
+            if (!eq(key, "root") and !eq(key, "binary") and !eq(key, "files") and !eq(key, "launch")) return error.UnknownSidecarOption;
+        }
+        const binary = try binaryFor(obj.get("binary") orelse return error.MissingSidecarBinary, selected);
+        const root = obj.get("root") orelse Value{ .string = "." };
+        const files = try stringList(allocator, obj.get("files"), false);
+        try unique(files, binary);
+        plans[i] = .{
+            .name = name,
+            .root = if (root == .string and eq(root.string, ".")) "." else try projectPath(root),
+            .binary = binary,
+            .files = files,
+            .launch = try policy(allocator, obj.get("launch")),
+        };
+    }
+    return plans;
+}
+
+fn readAt(io: std.Io, file: std.Io.File, offset: u64, comptime len: usize) ![len]u8 {
+    var buf: [len]u8 = undefined;
+    if (try file.readPositionalAll(io, &buf, offset) != len) return error.TruncatedSidecar;
+    return buf;
+}
+
+fn thinMach(header: []const u8, cpu: u32) bool {
+    return std.mem.readInt(u32, header[0..4], .little) == 0xfeedfacf and
+        std.mem.readInt(u32, header[4..8], .little) == cpu and
+        std.mem.readInt(u32, header[12..16], .little) == 2; // MH_EXECUTE
+}
+
+// Inspect the copied bytes, never execute an untrusted or cross-target helper.
+fn matches(io: std.Io, file: std.Io.File, size: u64, os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) !bool {
+    const arm = arch == .aarch64;
+    const h = try readAt(io, file, 0, 64);
+    switch (os) {
+        .linux => return std.mem.eql(u8, h[0..7], "\x7fELF\x02\x01\x01") and
+            (std.mem.readInt(u16, h[16..18], .little) == 2 or std.mem.readInt(u16, h[16..18], .little) == 3) and
+            std.mem.readInt(u16, h[18..20], .little) == @as(u16, if (arm) 183 else 62) and
+            std.mem.readInt(u32, h[20..24], .little) == 1 and std.mem.readInt(u64, h[24..32], .little) != 0 and
+            std.mem.readInt(u16, h[52..54], .little) == 64,
+        .windows => {
+            if (!eq(h[0..2], "MZ")) return false;
+            const offset: u64 = std.mem.readInt(u32, h[60..64], .little);
+            if (offset < 64) return false;
+            const pe = try readAt(io, file, offset, 26);
+            const optional = std.mem.readInt(u16, pe[20..22], .little);
+            return eq(pe[0..4], "PE\x00\x00") and
+                std.mem.readInt(u16, pe[4..6], .little) == @as(u16, if (arm) 0xaa64 else 0x8664) and
+                std.mem.readInt(u16, pe[22..24], .little) & 0x2002 == 2 and
+                optional >= 112 and offset + 24 + optional <= size and std.mem.readInt(u16, pe[24..26], .little) == 0x20b;
+        },
+        .macos => {
+            const cpu: u32 = if (arm) 0x0100000c else 0x01000007;
+            const magic = std.mem.readInt(u32, h[0..4], .big);
+            if (magic != 0xcafebabe and magic != 0xcafebabf) return thinMach(&h, cpu);
+            const wide = magic == 0xcafebabf;
+            const stride: u64 = if (wide) 32 else 20;
+            const count = std.mem.readInt(u32, h[4..8], .big);
+            if (count > 64 or 8 + stride * count > size) return false;
+            for (0..count) |i| {
+                const slice = try readAt(io, file, 8 + i * stride, 24);
+                if (std.mem.readInt(u32, slice[0..4], .big) != cpu) continue;
+                const offset: u64 = if (wide) std.mem.readInt(u64, slice[8..16], .big) else std.mem.readInt(u32, slice[8..12], .big);
+                const len: u64 = if (wide) std.mem.readInt(u64, slice[16..24], .big) else std.mem.readInt(u32, slice[12..16], .big);
+                if (offset < 8 + stride * count or offset > size or len < 32 or len > size - offset) return false;
+                return thinMach(&try readAt(io, file, offset, 32), cpu);
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+fn childDir(io: std.Io, root: Dir, path: String) !Dir {
+    var current = try root.openDir(io, ".", .{});
+    errdefer current.close(io);
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (eq(part, ".")) continue;
+        const next = try current.openDir(io, part, .{ .follow_symlinks = false });
+        current.close(io);
+        current = next;
+    }
+    return current;
+}
+
+fn stageFile(io: std.Io, root: Dir, dest: Dir, path: String, target: ?Target) !u64 {
+    const parent = try childDir(io, root, std.fs.path.dirname(path) orelse ".");
+    defer parent.close(io);
+    const name = std.fs.path.basename(path);
+    if ((try parent.statFile(io, name, .{ .follow_symlinks = false })).kind != .file) return error.InvalidSidecarFile;
+    const input = try parent.openFile(io, name, .{ .follow_symlinks = false });
+    defer input.close(io);
+    const stat = try input.stat(io);
+    if (stat.kind != .file) return error.InvalidSidecarFile;
+    const executable = builtin.os.tag != .windows and stat.permissions.toMode() & 0o111 != 0;
+    if (builtin.os.tag != .windows and target != null and !executable) return error.MissingSidecarExecutePermission;
+
+    if (std.fs.path.dirname(path)) |dir| try dest.createDirPath(io, dir);
+    const output = try dest.createFile(io, path, .{ .exclusive = true, .read = target != null });
+    defer output.close(io);
+    var reader = input.reader(io, &.{});
+    var buf: [4096]u8 = undefined;
+    var writer = output.writer(io, &buf);
+    const bytes = writer.interface.sendFileAll(&reader, .unlimited) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        error.WriteFailed => return writer.err.?,
+    };
+    try writer.flush();
+    if (bytes != stat.size) return error.SidecarSourceChanged;
+    if (builtin.os.tag != .windows) try output.setPermissions(io, .fromMode(if (executable) 0o755 else 0o644));
+    if (target) |t| {
+        if (!try matches(io, output, bytes, builtin.os.tag, t.arch)) return error.WrongSidecarExecutable;
+    }
+    return bytes;
+}
+
+pub const Report = struct { helper_bytes: []const u64 = &.{}, total_bytes: u64 = 0 };
+
+pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, resources: Dir, plans: []const Plan) !Report {
+    if (plans.len == 0) return .{};
+    const temp = ".hutch-sidecars";
+    try resources.createDir(io, temp, .default_dir);
+    errdefer resources.deleteTree(io, temp) catch {};
+    var manifest: Manifest = .{ .target = try targetName(allocator, target) };
+    const sizes = try allocator.alloc(u64, plans.len);
+    var total: u64 = 0;
+    {
+        const dir = try resources.openDir(io, temp, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        for (plans, sizes) |plan, *size| {
+            const source = try childDir(io, project, plan.root);
+            defer source.close(io);
+            try dir.createDir(io, plan.name, .default_dir);
+            const dest = try dir.openDir(io, plan.name, .{ .follow_symlinks = false });
+            defer dest.close(io);
+            size.* = try stageFile(io, source, dest, plan.binary, target);
+            for (plan.files) |path| size.* += try stageFile(io, source, dest, path, null);
+            total += size.*;
+            try manifest.sidecars.map.put(allocator, plan.name, .{
+                .launch = plan.launch,
+                .executable = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ plan.name, plan.binary }),
+            });
+        }
+        const json = try std.json.Stringify.valueAlloc(allocator, manifest, .{});
+        const output = try dir.createFile(io, "sidecars.json", .{ .exclusive = true });
+        defer output.close(io);
+        try output.writeStreamingAll(io, json);
+        try output.writeStreamingAll(io, "\n");
+        total += json.len + 1;
+    }
+    try resources.renamePreserve(temp, resources, "sidecars", io);
+    return .{ .helper_bytes = sizes, .total_bytes = total };
+}
+
+test "custom helper staging reads the current architecture and preserves the launch contract" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.createDirPath(io, "Vendor 名/files");
+    try dir.writeFile(io, .{ .sub_path = "Vendor 名/files/data.txt", .data = "hi" });
+    const exe = try std.process.executablePathAlloc(io, a);
+    try Dir.cwd().copyFile(exe, dir, "Vendor 名/files/tool", io, .{});
+    const raw = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"converter":{"root":"./Vendor 名","binary":"files/tool","files":["./files/data.txt"],"launch":{"allowArgs":true,"env":["LANG"]}}}
+    , .{});
+    const plans = try resolve(a, .native(), raw);
+    const result = try stage(a, io, .native(), dir, dir, plans);
+    const json = try dir.readFileAlloc(io, "sidecars/sidecars.json", a, .limited(4096));
+    const manifest = try std.json.parseFromSliceLeaky(Manifest, a, json, .{});
+    const entry = manifest.sidecars.map.get("converter").?;
+    try std.testing.expectEqualStrings("binary", entry.runtime);
+    try std.testing.expectEqualStrings("converter/files/tool", entry.executable);
+    try std.testing.expect(entry.launch.allowArgs);
+    try std.testing.expectEqualStrings("LANG", entry.launch.env[0]);
+    try std.testing.expectEqualStrings("hi", try dir.readFileAlloc(io, "sidecars/converter/files/data.txt", a, .limited(8)));
+    try std.testing.expectEqual(result.helper_bytes[0] + json.len, result.total_bytes);
+    try std.testing.expectError(error.PathAlreadyExists, stage(a, io, .native(), dir, dir, plans));
+}
+
+test "target map matches the Electrobun fixture and launch permissions default to empty" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const targets = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"macos-arm64":"vendor/macos-arm64/convert","macos-x64":"vendor/macos-x64/convert","linux-arm64":"vendor/linux-arm64/convert","linux-x64":"vendor/linux-x64/convert","win-arm64":"vendor/win-arm64/convert.exe","win-x64":"vendor/win-x64/convert.exe"}
+    , .{});
+    for (targets.object.keys(), targets.object.values()) |key, item| {
+        try std.testing.expectEqualStrings(item.string, try binaryFor(targets, key));
+    }
+    const fixture = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"converter":{"root":"vendor","binary":"convert"}}
+    , .{});
+    const plans = try resolve(a, .native(), fixture);
+    const plan = plans[0];
+    const entry = Entry{ .executable = try std.fmt.allocPrint(a, "{s}/{s}", .{ plan.name, plan.binary }), .launch = plan.launch };
+    try std.testing.expectEqualStrings(
+        \\{"runtime":"binary","executable":"converter/convert","launch":{"allowArgs":false,"env":[]}}
+    , try std.json.Stringify.valueAlloc(a, entry, .{}));
+}
+
+test "reject invalid declarations before staging any sidecars" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { String, anyerror }{
+        .{ "{\"a\":{\"mainProcess\":\"bun\"}}", error.UnsupportedSourceSidecar },
+        .{ "{\"a\":{\"binary\":\"x\",\"rust\":{}}}", error.UnknownSidecarOption },
+        .{ "{\"a\":{\"binary\":{}}}", error.MissingSidecarTarget },
+        .{ "{\"a\":{\"binary\":{\"win-32\":\"x\"}}}", error.InvalidSidecarTarget },
+        .{ "{\"aux\":{\"binary\":\"x\"}}", error.InvalidSidecarName },
+        .{ "{\"tool\":{\"binary\":\"x\"},\"Tool\":{\"binary\":\"y\"}}", error.DuplicateSidecarValue },
+        .{ "{\"a\":{\"binary\":\"../x\"}}", error.InvalidSidecarPath },
+        .{ "{\"a\":{\"binary\":\"x\",\"files\":[\"X\"]}}", error.DuplicateSidecarValue },
+        .{ "{\"a\":{\"binary\":\"x\",\"root\":\"C:/project\"}}", error.InvalidSidecarPath },
+        .{ "{\"a\":{\"binary\":\"x\",\"launch\":{\"env\":[\"A=1\"]}}}", error.InvalidSidecarEnvironment },
+        .{ "{\"a\":{\"binary\":\"x\",\"launch\":{\"env\":[\"Path\",\"PATH\"]}}}", error.DuplicateSidecarValue },
+        .{ "{\"a\":{\"binary\":\"x\",\"launch\":{\"shell\":true}}}", error.InvalidSidecarLaunch },
+    }) |case| {
+        const raw = try std.json.parseFromSliceLeaky(Value, a, case[0], .{});
+        try std.testing.expectError(case[1], resolve(a, .native(), raw));
+    }
+}
+
+test "empty, malformed and linked payloads leave no partial staging files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const none = try stage(a, io, .native(), dir, dir, try resolve(a, .native(), null));
+    try std.testing.expectEqual(@as(u64, 0), none.total_bytes);
+    const plans = try resolve(a, .native(), try std.json.parseFromSliceLeaky(Value, a,
+        \\{"tool":{"binary":"my-tool"}}
+    , .{}));
+    try dir.writeFile(io, .{ .sub_path = "my-tool", .data = &(@as([128]u8, @splat(0))) });
+    if (builtin.os.tag != .windows) {
+        try dir.setFilePermissions(io, "my-tool", .fromMode(0o644), .{});
+        try std.testing.expectError(error.MissingSidecarExecutePermission, stage(a, io, .native(), dir, dir, plans));
+        try dir.setFilePermissions(io, "my-tool", .fromMode(0o755), .{});
+    }
+    try std.testing.expectError(error.WrongSidecarExecutable, stage(a, io, .native(), dir, dir, plans));
+    if (builtin.os.tag != .windows) {
+        try dir.deleteFile(io, "my-tool");
+        try dir.symLink(io, "another-file", "my-tool", .{});
+        try std.testing.expectError(error.InvalidSidecarFile, stage(a, io, .native(), dir, dir, plans));
+    }
+    try std.testing.expectError(error.FileNotFound, dir.statFile(io, ".hutch-sidecars", .{}));
+    try std.testing.expectError(error.FileNotFound, dir.statFile(io, "sidecars", .{}));
+}

@@ -7,6 +7,7 @@ const store_locks = @import("store_locks.zig");
 const version_selector = @import("version_selector.zig");
 const electrobun_artifacts = @import("electrobun_artifacts.zig");
 const electrobun_devkit = @import("electrobun_devkit.zig");
+const sidecars = @import("electrobun_sidecars.zig");
 const electrobun_templates = @import("electrobun_templates.zig");
 const project_state = @import("project_state.zig");
 const release_store = @import("release_store.zig");
@@ -111,6 +112,7 @@ const Context = struct {
 };
 
 const CommandContext = struct {
+    helpers: []const sidecars.Plan = &.{},
     raw_json: []const u8,
     root: std.json.Value,
     build_env: BuildEnvironment,
@@ -793,8 +795,17 @@ fn loadConfig(ctx: *const Context, build_env: BuildEnvironment) !CommandContext 
 
     return .{
         .raw_json = try ctx.allocator.dupe(u8, trimmed),
+        .helpers = try resolveSidecars(ctx, parsed),
         .root = parsed,
         .build_env = build_env,
+    };
+}
+
+fn resolveSidecars(ctx: *const Context, root: std.json.Value) ![]const sidecars.Plan {
+    const build = getObjectField(root, "build") orelse return &.{};
+    return sidecars.resolve(ctx.allocator, ctx.target, build.get("sidecars")) catch |err| {
+        ctx.writeStderr("hutch electrobun: build.sidecars requires named custom executables for {s}-{s}: {t}\n", .{ ctx.target.osName(), ctx.target.archName(), err });
+        return err;
     };
 }
 
@@ -2964,7 +2975,7 @@ const SigningTarget = struct {
 
 fn codesignBundle(
     ctx: *const Context,
-    _: CommandContext,
+    config: CommandContext,
     bundle_root: []const u8,
     entitlements_path: []const u8,
 ) !void {
@@ -3039,7 +3050,7 @@ fn codesignBundle(
             ctx,
             developer_id,
             target.path,
-            if (target.is_macho and machOUsesEntitlements(target.relative_path)) entitlements_path else null,
+            if (target.is_macho and machOUsesEntitlements(target.relative_path) and !isCustomSidecar(config, target.relative_path)) entitlements_path else null,
             true,
         );
     }
@@ -3048,7 +3059,7 @@ fn codesignBundle(
             ctx,
             developer_id,
             target.path,
-            if (std.mem.endsWith(u8, target.relative_path, ".app")) entitlements_path else null,
+            if (std.mem.endsWith(u8, target.relative_path, ".app") and !isCustomSidecar(config, target.relative_path)) entitlements_path else null,
             true,
         );
     }
@@ -3244,7 +3255,21 @@ test "macOS signing seals nested code and Cottontail resources through update ar
     try fixture.write("entitlements.plist", "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>" ++
         "<key>com.apple.security.cs.allow-jit</key><true/></dict></plist>");
 
-    try codesignBundle(&ctx, undefined, try fixture.path(app), try fixture.path("entitlements.plist"));
+    const config = CommandContext{
+        .raw_json = "",
+        .root = .null,
+        .build_env = .canary,
+        .helpers = try sidecars.resolve(allocator, .{ .arch = .x86_64 }, try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+            \\{"converter":{"binary":"unsigned-main"}}
+        , .{})),
+    };
+    const resources = try tmp.dir.openDir(io, app ++ "/Contents/Resources", .{});
+    defer resources.close(io);
+    _ = try sidecars.stage(allocator, io, .{ .arch = .x86_64 }, tmp.dir, resources, config.helpers);
+    const vendor = app ++ "/Contents/Resources/sidecars/converter/unsigned-main";
+    try codesignBundle(&ctx, config, try fixture.path(app), try fixture.path("entitlements.plist"));
+    const vendor_rights = try fixture.command(&.{ "/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", try fixture.path(vendor) });
+    try std.testing.expect(std.mem.indexOf(u8, vendor_rights, "allow-jit") == null);
     _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", try fixture.path(app) });
     for ([_][]const u8{ helper, service, framework, resource_bundle, capability_library }) |relative| {
         _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--strict", try fixture.path(relative) });
@@ -3264,6 +3289,9 @@ test "macOS signing seals nested code and Cottontail resources through update ar
         try std.testing.expectEqualStrings(try std.mem.concat(allocator, u8, &.{ "../Resources/", name }), link_buffer[0..target_len]);
     }
     _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--strict", try fixture.path("restored/" ++ capability_library) });
+    _ = try fixture.command(&.{ "/usr/bin/codesign", "--verify", "--strict", try fixture.path("restored/" ++ vendor) });
+    const restored_helper = try tmp.dir.statFile(io, "restored/" ++ vendor, .{});
+    try std.testing.expect(restored_helper.permissions.toMode() & 0o111 != 0);
     try fixture.write("restored/" ++ bytecode, "tampered bytecode resource\n");
     const tampered_bytecode = try std.process.run(allocator, io, .{
         .argv = &.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", try fixture.path(restored_app) },
@@ -3284,6 +3312,11 @@ test "macOS signing seals nested code and Cottontail resources through update ar
         .environ_map = &environment,
     });
     try std.testing.expect(termExitCode(tampered.term) != 0);
+}
+
+// Vendor tools do not inherit app capabilities such as JIT and unsigned memory.
+fn isCustomSidecar(config: CommandContext, path: []const u8) bool {
+    return config.helpers.len != 0 and std.mem.startsWith(u8, path, "Contents/Resources/sidecars/");
 }
 
 fn machOUsesEntitlements(path: []const u8) bool {
@@ -6787,6 +6820,21 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     try copyStaticAssets(ctx, config.root, bundle.app_code_dir);
     try installBundleAssets(ctx, config, bundle, true);
 
+    if (config.helpers.len != 0) {
+        const project = try std.Io.Dir.openDirAbsolute(ctx.io, ctx.project_root, .{});
+        defer project.close(ctx.io);
+        const resources = try std.Io.Dir.openDirAbsolute(ctx.io, bundle.resources_dir, .{ .follow_symlinks = false });
+        defer resources.close(ctx.io);
+        const report = sidecars.stage(ctx.allocator, ctx.io, ctx.target, project, resources, config.helpers) catch |err| {
+            ctx.writeStderr("hutch electrobun: could not stage build.sidecars for {s}-{s}: {t}\n", .{ ctx.target.osName(), ctx.target.archName(), err });
+            return err;
+        };
+        for (config.helpers, report.helper_bytes) |helper, bytes| {
+            ctx.writeStdout("sidecar {s}: {d} bytes\n", .{ helper.name, bytes });
+        }
+        ctx.writeStdout("sidecars including manifest (before signing): {d} bytes\n", .{report.total_bytes});
+    }
+
     const carrot_dir = try buildCarrotOutput(ctx, config, bundle);
     if (carrot_dir) |dir| {
         var extra_env = std.process.Environ.Map.init(ctx.allocator);
@@ -8981,6 +9029,12 @@ fn collectWatchRoots(ctx: *const Context, root: std.json.Value) !std.ArrayList([
                 try appendWatchRoot(ctx, &roots, dirnameOrSelf(source_path));
             }
         }
+    }
+
+    for (try resolveSidecars(ctx, root)) |plan| {
+        const base = try absoluteProjectPath(ctx, plan.root);
+        try appendWatchRoot(ctx, &roots, try std.fs.path.join(ctx.allocator, &.{ base, plan.binary }));
+        for (plan.files) |file| try appendWatchRoot(ctx, &roots, try std.fs.path.join(ctx.allocator, &.{ base, file }));
     }
 
     if (getValueFieldFromObject(build, "watch")) |watch_value| {
@@ -13317,4 +13371,31 @@ test "Spark defaults to releaseSmall and requires explicit releaseFast with its 
     try std.testing.expectEqualStrings("spark-guest.dll", try sparkGuestLibrary(.windows));
     try std.testing.expectEqualStrings("spark-guest.so", try sparkGuestLibrary(.linux));
     try std.testing.expectError(error.UnsupportedElectrobunPlatform, sparkGuestLibrary(.ios));
+}
+
+test "watch signature tracks only selected custom sidecar files" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    try tmp.dir.createDirPath(io, "vendor");
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"bun":{"entrypoint":"src/index.ts"},"sidecars":{"worker":{"root":"vendor","binary":"worker","files":["data"]}}}}
+    , .{});
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var init: std.process.Init = undefined;
+    init.gpa = std.testing.allocator;
+    const ctx = Context{ .init = init, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const before = try watchSignature(&ctx, config);
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/other", .data = "ignored" });
+    try std.testing.expectEqual(before, try watchSignature(&ctx, config));
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/worker", .data = "app" });
+    const worker = try watchSignature(&ctx, config);
+    try std.testing.expect(before != worker);
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/data", .data = "updated" });
+    try std.testing.expect(worker != try watchSignature(&ctx, config));
 }
