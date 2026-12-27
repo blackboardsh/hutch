@@ -8,6 +8,7 @@ const version_selector = @import("version_selector.zig");
 const electrobun_artifacts = @import("electrobun_artifacts.zig");
 const electrobun_devkit = @import("electrobun_devkit.zig");
 const sidecars = @import("electrobun_sidecars.zig");
+const launch_associations = @import("electrobun_launch_associations.zig");
 const electrobun_templates = @import("electrobun_templates.zig");
 const project_state = @import("project_state.zig");
 const release_store = @import("release_store.zig");
@@ -6740,6 +6741,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
         try writeInfoPlist(ctx, config, bundle);
     }
 
+    try launch_associations.write(ctx.allocator, ctx.io, builtin.os.tag, config.root, bundle.resources_dir);
     try copyBundledUninstallManager(ctx, bundle, platform_paths);
     try copyPath(ctx, platform_paths.launcher, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() }));
     if (main_process == .bun) {
@@ -12984,6 +12986,7 @@ test "Linux bundle archives desktop entries independently of icon configuration"
     const cases = [_]struct {
         directory: []const u8,
         icon_state: IconState,
+        with_associations: bool = false,
         build_env: BuildEnvironment,
         desktop_stem: []const u8,
         display_name: []const u8,
@@ -12992,12 +12995,13 @@ test "Linux bundle archives desktop entries independently of icon configuration"
         .{
             .directory = "valid-icon",
             .icon_state = .valid,
+            .with_associations = true,
             .build_env = .stable,
             .desktop_stem = "ArchiveApp",
             .display_name = "Archive App",
             .config_json =
             \\{
-            \\  "app": {"name":"Archive App","description":"Archive fixture","identifier":"com.example.archive","version":"1.0.0"},
+            \\  "app": {"urlSchemes":["archive"],"name":"Archive App","description":"Archive fixture","identifier":"com.example.archive","version":"1.0.0"},
             \\  "build": {"mainProcess":"cottontail","linux":{"icon":"icon.png"}}
             \\}
             ,
@@ -13088,6 +13092,7 @@ test "Linux bundle archives desktop entries independently of icon configuration"
             .app_code_dir = app_code_dir,
         };
 
+        try launch_associations.write(allocator, io, .linux, root, bundle.resources_dir);
         try installLinuxBundleAssets(&ctx, config, bundle);
 
         const desktop_name = try std.mem.concat(allocator, u8, &.{ case.desktop_stem, ".desktop" });
@@ -13110,6 +13115,7 @@ test "Linux bundle archives desktop entries independently of icon configuration"
         try createBundleTar(&ctx, bundle_root, tar_path);
         const archive = try std.Io.Dir.cwd().readFileAlloc(io, tar_path, allocator, .limited(1024 * 1024));
         try std.testing.expect(std.mem.indexOf(u8, archive, desktop_name) != null);
+        try std.testing.expectEqual(case.with_associations, std.mem.indexOf(u8, archive, "Resources/launch-associations.json") != null);
     }
 }
 
