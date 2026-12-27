@@ -75,7 +75,7 @@ test(
         app: { name: "Spark", identifier: "dev.electrobun.test.spark", version:"1.0.0" },
         build: {
           spark: ${JSON.stringify({ entrypoint: "app.wasm", optimize })},
-          mac: { icons:null, bundleThunder: ${thunder} },
+          mac: { bundleThunder: ${thunder} },
           linux: { bundleThunder: ${thunder} },
         }
       }`,
@@ -108,6 +108,10 @@ test(
       stub("hop");
       assert.match(buildApp("fast").stderr, /build.spark.optimize must be releaseSmall or releaseFast/);
       success(buildApp());
+      if (mac) {
+        assert.equal(existsSync(join(dir, "Resources/AppIcon.icns")), false);
+        assert.doesNotMatch(readFileSync(join(dir, "Info.plist"), "utf8"), /CFBundleIconFile/);
+      }
       assert.deepEqual(readFileSync(join(dir, "Resources/main.wasm")), wasm);
       assert.equal(existsSync(guest), false);
       assert.match(buildApp("releaseFast").stderr, /hop-fast/);

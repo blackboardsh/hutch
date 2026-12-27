@@ -2653,12 +2653,27 @@ test "expanded macOS packaging preserves the runnable payload while default pack
     try std.testing.expectEqualStrings("SIGNED PAYLOAD ARCHIVE", archive);
 }
 
-// Use the Hop app's own artwork when the project has no custom icon set.
-fn hopIconSet(ctx: *const Context, bundle: AppBundlePaths) ![]const u8 {
+fn macIconSource(ctx: *const Context, root: std.json.Value, icons: []const u8) !?[]const u8 {
+    const source = try absoluteProjectPath(ctx, icons);
+    if (!std.mem.eql(u8, icons, "icon.iconset") or pathExists(ctx.io, source)) return source;
+    const process = try getMainProcess(root);
+    if (process != .spark and process != .hop) return source;
+
+    // Like copySparkResources, look beside the entrypoint. The outer release
+    // wrapper has no unpacked resources, and artwork is optional in both bundles.
+    const entry = try resolveMainEntrypoint(ctx, root, process);
+    const png = try std.fs.path.join(ctx.allocator, &.{ dirnameOrSelf(entry), "icon.png" });
+    std.Io.Dir.accessAbsolute(ctx.io, png, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return png;
+}
+
+fn hopIconSet(ctx: *const Context, png: []const u8) ![]const u8 {
     const temp = try ensureCliTempDir(ctx);
     const icons = try std.fs.path.join(ctx.allocator, &.{ temp, "Hop.iconset" });
     try createOutputDirWithin(ctx, temp, icons);
-    const png = try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "icon.png" });
     for ([_]usize{ 16, 32, 128, 256, 512 }) |points| {
         for ([_]usize{ 1, 2 }) |scale| {
             const size = try std.fmt.allocPrint(ctx.allocator, "{d}", .{points * scale});
@@ -2689,10 +2704,12 @@ fn installBundleAssets(
     switch (builtin.os.tag) {
         .macos => {
             const platform = platformBuildObject(config.root) orelse return;
-            if (getStringFieldFromObject(platform, "icons")) |icons| {
-                var source = try absoluteProjectPath(ctx, icons);
-                if (std.mem.eql(u8, icons, "icon.iconset") and !pathExists(ctx.io, source) and (try getMainProcess(config.root) == .spark or try getMainProcess(config.root) == .hop))
-                    source = try hopIconSet(ctx, bundle);
+            if (getStringFieldFromObject(platform, "icons")) |icons| icon: {
+                const input = try macIconSource(ctx, config.root, icons) orelse break :icon;
+                const source = if (std.mem.eql(u8, icons, "icon.iconset") and std.mem.endsWith(u8, input, ".png"))
+                    try hopIconSet(ctx, input)
+                else
+                    input;
                 if (!pathExists(ctx.io, source)) {
                     ctx.writeStderr("hutch electrobun: macOS icon source not found: {s}\n", .{source});
                 } else {
@@ -9939,12 +9956,13 @@ fn infoPlistContents(ctx: *const Context, config: CommandContext) ![]const u8 {
         try getAppVersion(ctx, config.root),
     );
     try appendPlistStringEntry(&output, ctx.allocator, 4, "CFBundlePackageType", "APPL");
-    try appendPlistStringEntry(&output, ctx.allocator, 4, "CFBundleIconFile", "AppIcon");
 
     const build = getObjectField(config.root, "build");
     const mac = if (build) |object| getObjectFieldFromObject(object, "mac") else null;
     if (mac) |platform| {
         if (getStringFieldFromObject(platform, "icons")) |icons| {
+            if (try macIconSource(ctx, config.root, icons) != null)
+                try appendPlistStringEntry(&output, ctx.allocator, 4, "CFBundleIconFile", "AppIcon");
             if (std.mem.endsWith(u8, icons, ".icon")) {
                 try appendPlistStringEntry(
                     &output,
