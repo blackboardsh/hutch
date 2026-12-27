@@ -5258,7 +5258,7 @@ fn appendProjectZigBuildArguments(
     build_script_path: []const u8,
     install_prefix: []const u8,
     cache_dir: []const u8,
-    zig_sdk_path: []const u8,
+    zig_sdk_path: ?[]const u8,
     build_env: BuildEnvironment,
     target: ElectrobunTarget,
 ) !void {
@@ -5274,7 +5274,8 @@ fn appendProjectZigBuildArguments(
     try argv.append(allocator, try std.fmt.allocPrint(allocator, "-Dtarget={s}", .{zigTargetNameFor(builtin.os.tag, target.arch)}));
     if (builtin.os.tag == .windows or builtin.os.tag == .macos) try argv.append(allocator, "-Dcpu=baseline");
     try argv.append(allocator, if (build_env == .dev) "-Doptimize=Debug" else "-Doptimize=ReleaseSmall");
-    try argv.append(allocator, try std.fmt.allocPrint(allocator, "-Delectrobun-sdk={s}", .{zig_sdk_path}));
+    // Standalone sidecar build scripts do not declare the host SDK option.
+    if (zig_sdk_path) |path| try argv.append(allocator, try std.fmt.allocPrint(allocator, "-Delectrobun-sdk={s}", .{path}));
 }
 
 fn prepareZigBuildEnvironment(ctx: *const Context, env_map: *std.process.Environ.Map) !void {
@@ -5342,12 +5343,26 @@ fn openProjectZigCache(ctx: *const Context) !struct { directory: std.Io.Dir, pat
     };
 }
 
-fn buildZigMainExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths) ![]const u8 {
-    const build_script_path = try requireProjectZigBuildFile(ctx);
+const NativeExecutableRole = enum { main, sidecar };
 
-    const projection = platform_paths.projection orelse return error.ElectrobunDevkitNotProjected;
-    const zig_sdk_path = projection.zig_entrypoint;
-    if (!pathExists(ctx.io, zig_sdk_path)) return error.ZigSdkNotFound;
+fn buildZigMainExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths) ![]const u8 {
+    return buildZigExecutable(ctx, config, platform_paths, bundle, .main);
+}
+
+// The dispatcher supplies the helper project root, its own toolchain pins
+// and a fresh, name-scoped build_root. Each project installs bin/main.
+fn buildZigSidecar(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths, _: []const u8) ![]const u8 {
+    return buildZigExecutable(ctx, config, platform_paths, bundle, .sidecar);
+}
+
+fn buildZigExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths, role: NativeExecutableRole) ![]const u8 {
+    const build_script_path = try requireProjectZigBuildFile(ctx);
+    const zig_sdk_path: ?[]const u8 = if (role == .main) sdk: {
+        const projection = platform_paths.projection orelse return error.ElectrobunDevkitNotProjected;
+        if (!pathExists(ctx.io, projection.zig_entrypoint)) return error.ZigSdkNotFound;
+        break :sdk projection.zig_entrypoint;
+    } else null;
+    if (role == .sidecar) try ensureOutputTargetWithin(ctx, ctx.project_root, build_script_path);
 
     const leased_zig_toolchain = try resolveBuildToolchain(ctx, config.root, platform_paths, .zig);
     defer leased_zig_toolchain.close(ctx.io);
@@ -6504,6 +6519,35 @@ test "Go v2 project validation requires owned modules and a package directory" {
 }
 
 fn buildOdinMainExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths) ![]const u8 {
+    return buildOdinExecutable(ctx, config, platform_paths, bundle, .main);
+}
+
+fn buildOdinSidecar(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths, _: []const u8) ![]const u8 {
+    if (!ctx.target.isNative()) return error.UnsupportedCrossArchitectureSidecar;
+    return buildOdinExecutable(ctx, config, platform_paths, bundle, .sidecar);
+}
+
+const OdinBuildInput = struct { path: []const u8, single_file: bool };
+
+fn odinBuildInput(ctx: *const Context, entrypoint: []const u8, role: NativeExecutableRole) !OdinBuildInput {
+    // Keep the host's existing convention: compile the containing package.
+    if (role == .main) {
+        if (!pathExists(ctx.io, entrypoint)) return error.OdinEntrypointNotFound;
+        return .{ .path = std.fs.path.dirname(entrypoint) orelse entrypoint, .single_file = false };
+    }
+    try ensureOutputTargetWithin(ctx, ctx.project_root, entrypoint);
+    const stat = std.Io.Dir.cwd().statFile(ctx.io, entrypoint, .{ .follow_symlinks = false }) catch return error.OdinEntrypointNotFound;
+    return switch (stat.kind) {
+        .directory => .{ .path = entrypoint, .single_file = false },
+        .file => if (std.mem.endsWith(u8, entrypoint, ".odin"))
+            .{ .path = entrypoint, .single_file = true }
+        else
+            error.InvalidOdinEntrypoint,
+        else => error.InvalidOdinEntrypoint,
+    };
+}
+
+fn buildOdinExecutable(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, bundle: AppBundlePaths, role: NativeExecutableRole) ![]const u8 {
     if (builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) {
         ctx.writeStderr("hutch electrobun: Odin main processes are not supported on Windows ARM64\n", .{});
         return error.OdinWindowsArm64Unsupported;
@@ -6513,30 +6557,23 @@ fn buildOdinMainExecutable(ctx: *const Context, config: CommandContext, platform
     const odin_toolchain = leased_odin_toolchain.resolution;
     const odin_binary = odin_toolchain.binary;
 
-    const devkit = platform_paths.devkit orelse return error.ElectrobunDevkitNotResolved;
-    const projection = platform_paths.projection orelse return error.ElectrobunDevkitNotProjected;
-    const odin_sdk_collection = projection.odin_collection;
-    const odin_sdk_path = projection.odin_entrypoint;
-    const odin_collection_name = devkit.sdks.odin.collection_name;
-    if (!pathExists(ctx.io, odin_sdk_path)) return error.OdinSdkNotFound;
-
-    const entrypoint = try resolveMainEntrypoint(ctx, config.root, .odin);
-    if (!pathExists(ctx.io, entrypoint)) return error.OdinEntrypointNotFound;
+    const input = try odinBuildInput(ctx, try resolveMainEntrypoint(ctx, config.root, .odin), role);
 
     const temp_build_dir = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, ".electrobun-odin-main", try std.fmt.allocPrint(ctx.allocator, "{s}-{s}", .{ osName(), ctx.target.archName() }) });
     try createOutputDirWithin(ctx, bundle.build_root, temp_build_dir);
     const odin_out_bin = try std.fs.path.join(ctx.allocator, &.{ temp_build_dir, executableFileName("main") });
-    const entrypoint_dir = std.fs.path.dirname(entrypoint) orelse entrypoint;
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(ctx.allocator);
-    try argv.appendSlice(ctx.allocator, &.{
-        odin_binary,
-        "build",
-        entrypoint_dir,
-        try std.fmt.allocPrint(ctx.allocator, "-out:{s}", .{odin_out_bin}),
-        try std.fmt.allocPrint(ctx.allocator, "-collection:{s}={s}", .{ odin_collection_name, odin_sdk_collection }),
-    });
+    try argv.appendSlice(ctx.allocator, &.{ odin_binary, "build", input.path });
+    if (input.single_file) try argv.append(ctx.allocator, "-file");
+    try argv.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "-out:{s}", .{odin_out_bin}));
+    if (role == .main) {
+        const devkit = platform_paths.devkit orelse return error.ElectrobunDevkitNotResolved;
+        const projection = platform_paths.projection orelse return error.ElectrobunDevkitNotProjected;
+        if (!pathExists(ctx.io, projection.odin_entrypoint)) return error.OdinSdkNotFound;
+        try argv.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "-collection:{s}={s}", .{ devkit.sdks.odin.collection_name, projection.odin_collection }));
+    }
     if (odinMainStackLinkerArg(builtin.os.tag)) |arg| {
         try argv.append(ctx.allocator, arg);
     }
@@ -11741,6 +11778,47 @@ test "Zig builds invoke the project build file with the projected SDK contract" 
         .{},
     );
     try std.testing.expectEqualStrings("-Doptimize=ReleaseSmall", argv.items[optimize_index]);
+}
+
+test "Zig sidecar builds use the selected target without requiring host SDK options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var argv: std.ArrayList([]const u8) = .empty;
+    const target: ElectrobunTarget = .{ .arch = if (builtin.cpu.arch == .aarch64) .x86_64 else .aarch64 };
+    try appendProjectZigBuildArguments(allocator, &argv, "zig", "/tool A/build.zig", "/tool A/install", "/tool A/cache", null, .stable, target);
+    try std.testing.expectEqualStrings("/tool A/build.zig", argv.items[4]);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(allocator, "-Dtarget={s}", .{zigTargetNameFor(builtin.os.tag, target.arch)}), argv.items[9]);
+    try std.testing.expectEqualStrings("-Doptimize=ReleaseSmall", argv.items[argv.items.len - 1]);
+    for (argv.items) |arg| try std.testing.expect(!std.mem.startsWith(u8, arg, "-Delectrobun-sdk="));
+}
+
+test "Odin sidecar accepts a standalone file or a package without changing host semantics" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "worker 雪", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "worker 雪/task.odin", .data = "package task" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "worker 雪/readme", .data = "" });
+    var ctx: Context = undefined;
+    ctx.allocator = allocator;
+    ctx.io = io;
+    ctx.project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    const dir = try absoluteProjectPath(&ctx, "worker 雪");
+    const file = try absoluteProjectPath(&ctx, "worker 雪/task.odin");
+    const package = try odinBuildInput(&ctx, dir, .sidecar);
+    try std.testing.expectEqualStrings(dir, package.path);
+    try std.testing.expect(!package.single_file);
+    const single = try odinBuildInput(&ctx, file, .sidecar);
+    try std.testing.expectEqualStrings(file, single.path);
+    try std.testing.expect(single.single_file);
+    try std.testing.expectEqualStrings(dir, (try odinBuildInput(&ctx, file, .main)).path);
+    try std.testing.expectError(error.InvalidOdinEntrypoint, odinBuildInput(&ctx, try absoluteProjectPath(&ctx, "worker 雪/readme"), .sidecar));
+    try std.testing.expectError(error.OdinEntrypointNotFound, odinBuildInput(&ctx, try absoluteProjectPath(&ctx, "missing.odin"), .sidecar));
+    try std.testing.expectError(error.UnsafeOutputPath, odinBuildInput(&ctx, try absoluteProjectPath(&ctx, "../escape.odin"), .sidecar));
 }
 
 test "locked subprocesses inherit build ownership while scrubbing Zig overrides" {
