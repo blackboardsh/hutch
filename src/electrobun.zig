@@ -805,7 +805,7 @@ fn loadConfig(ctx: *const Context, build_env: BuildEnvironment) !CommandContext 
 fn resolveSidecars(ctx: *const Context, root: std.json.Value) ![]const sidecars.Plan {
     const build = getObjectField(root, "build") orelse return &.{};
     return sidecars.resolve(ctx.allocator, ctx.target, build.get("sidecars")) catch |err| {
-        ctx.writeStderr("hutch electrobun: build.sidecars requires named custom executables for {s}-{s}: {t}\n", .{ ctx.target.osName(), ctx.target.archName(), err });
+        ctx.writeStderr("hutch electrobun: invalid build.sidecars declaration for {s}-{s}: {t}\n", .{ ctx.target.osName(), ctx.target.archName(), err });
         return err;
     };
 }
@@ -858,7 +858,12 @@ fn prepareProject(ctx: *const Context, config: CommandContext) !void {
     const helper_runtime = try resolveHelperRuntime(ctx);
     defer helper_runtime.close(ctx.io);
     const main_process = try getMainProcess(config.root);
-    const local_cottontail = if (main_process == .cottontail)
+    var needs_cottontail = main_process == .cottontail;
+    for (config.helpers) |helper| {
+        if (helper.runtime == .cottontail) needs_cottontail = true;
+        if (helper.runtime != .binary) try validateBuildTarget(ctx, helper.config);
+    }
+    const local_cottontail = if (needs_cottontail)
         try configuredBundledCottontailOverride(ctx, config.build_env)
     else
         null;
@@ -875,7 +880,7 @@ fn prepareProject(ctx: *const Context, config: CommandContext) !void {
     // or register the published app runtime they will not bundle.
     var bundled_cottontail: ?BundledCottontail = null;
     var pinned_cottontail = false;
-    if (main_process == .cottontail and local_cottontail == null) {
+    if (needs_cottontail and local_cottontail == null) {
         const pinned_cottontail_version = blk: {
             const product_graph = try managed_store.acquireUsageLock(ctx.init, ctx.allocator);
             defer product_graph.close(ctx.io);
@@ -950,28 +955,37 @@ fn prepareProject(ctx: *const Context, config: CommandContext) !void {
             helper_runtime.root orelse helper_runtime.executable,
         )) |object| try appendManagedObjectIfDistinct(ctx.allocator, &objects, object),
     }
+    try appendRuntimeDependencies(ctx, &objects, platform_paths, config.root, bundled_cottontail, pinned_cottontail);
+    for (config.helpers) |helper| {
+        if (helper.runtime != .binary) try appendRuntimeDependencies(ctx, &objects, platform_paths, helper.config, bundled_cottontail, pinned_cottontail);
+    }
+    try managed_store.registerPreparedProject(ctx.init, ctx.allocator, ctx.project_root, objects.items);
+}
+
+fn appendRuntimeDependencies(ctx: *const Context, objects: *std.ArrayList(managed_store.ManagedObject), platform_paths: PlatformPaths, root: std.json.Value, bundled_cottontail: ?BundledCottontail, pinned_cottontail: bool) !void {
+    const main_process = try getMainProcess(root);
     switch (main_process) {
-        .spark, .hop => if (try sparkOptimization(config.root, main_process) == .releaseFast) {
+        .spark, .hop => if (try sparkOptimization(root, main_process) == .releaseFast) {
             // Older devkits do not have an AOT runner. Diagnose that before
             // resolving a host toolchain that they cannot use.
-            _ = try sparkCompilerPaths(ctx, config.root, platform_paths, .releaseFast);
-            try appendManagedToolchain(ctx, &objects, .zig, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .zig));
+            _ = try sparkCompilerPaths(ctx, root, platform_paths, .releaseFast);
+            try appendManagedToolchain(ctx, objects, .zig, try resolveBuildToolchainUnderGraph(ctx, root, platform_paths, .zig));
         },
-        .zig => try appendManagedToolchain(ctx, &objects, .zig, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .zig)),
-        .rust => try appendManagedToolchain(ctx, &objects, .rust, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .rust)),
+        .zig => try appendManagedToolchain(ctx, objects, .zig, try resolveBuildToolchainUnderGraph(ctx, root, platform_paths, .zig)),
+        .rust => try appendManagedToolchain(ctx, objects, .rust, try resolveBuildToolchainUnderGraph(ctx, root, platform_paths, .rust)),
         .go => {
-            try appendManagedToolchain(ctx, &objects, .go, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .go));
+            try appendManagedToolchain(ctx, objects, .go, try resolveBuildToolchainUnderGraph(ctx, root, platform_paths, .go));
             if (builtin.os.tag == .windows) {
-                try appendManagedToolchain(ctx, &objects, .zig, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .zig));
+                try appendManagedToolchain(ctx, objects, .zig, try resolveBuildToolchainUnderGraph(ctx, root, platform_paths, .zig));
             }
         },
-        .odin => try appendManagedToolchain(ctx, &objects, .odin, try resolveBuildToolchainUnderGraph(ctx, config.root, platform_paths, .odin)),
+        .odin => try appendManagedToolchain(ctx, objects, .odin, try resolveBuildToolchainUnderGraph(ctx, root, platform_paths, .odin)),
         .bun => {
             const devkit = platform_paths.devkit orelse return error.ElectrobunDevkitNotResolved;
             // Historical schema-1 devkits carry their exact Bun executable
             // inside the already-registered Electrobun core object.
             if (devkit.runtime.bun == null) {
-                try appendManagedToolchain(ctx, &objects, .bun, try resolveBundledBunToolchainUnderGraph(ctx, config.root, platform_paths));
+                try appendManagedToolchain(ctx, objects, .bun, try resolveBundledBunToolchainUnderGraph(ctx, root, platform_paths));
             }
         },
         .cottontail => if (bundled_cottontail) |bundled| {
@@ -982,13 +996,12 @@ fn prepareProject(ctx: *const Context, config: CommandContext) !void {
                 bundled.executable,
             );
             if (object) |managed| {
-                try appendManagedObjectIfDistinct(ctx.allocator, &objects, managed);
+                try appendManagedObjectIfDistinct(ctx.allocator, objects, managed);
             } else if (pinned_cottontail) {
                 return error.BundledCottontailManagedObjectMissing;
             }
         },
     }
-    try managed_store.registerPreparedProject(ctx.init, ctx.allocator, ctx.project_root, objects.items);
 }
 
 fn appendManagedObjectIfDistinct(
@@ -1021,7 +1034,7 @@ fn appendManagedToolchain(
 ) !void {
     defer leased.close(ctx.io);
     if (try managed_store.managedToolchainObject(ctx.init, ctx.allocator, kind, leased.resolution)) |object| {
-        try objects.append(ctx.allocator, object);
+        try appendManagedObjectIfDistinct(ctx.allocator, objects, object);
     }
 }
 
@@ -6969,6 +6982,43 @@ fn copySparkResources(ctx: *const Context, source: []const u8, view: ?[]const u8
     }
 }
 
+fn buildSidecar(ctx: *const Context, plan: sidecars.Plan, build_env: BuildEnvironment, paths: PlatformPaths, bundle: AppBundlePaths) !sidecars.Artifact {
+    const config = CommandContext{ .raw_json = "", .root = plan.config, .build_env = build_env };
+    const output = try std.fs.path.join(ctx.allocator, &.{ try ensureCliTempDir(ctx), "sidecars", plan.name });
+    try recreateDirWithin(ctx, ctx.project_root, output);
+    var local = bundle;
+    local.build_root = output;
+    return switch (plan.runtime) {
+        .binary => unreachable,
+        .go => .{ .native = try buildGoSidecar(ctx, config, paths, local, plan.name) },
+        .rust => .{ .native = try buildRustSidecar(ctx, config, paths, local, plan.name) },
+        .zig => .{ .native = try buildZigSidecar(ctx, config, paths, local, plan.name) },
+        .odin => .{ .native = try buildOdinSidecar(ctx, config, paths, local, plan.name) },
+        .bun => .{ .guest = try buildBunSidecar(ctx, config, paths, local, plan.name) },
+        .cottontail => .{ .guest = try buildCottontailSidecar(ctx, config, paths, local, plan.name) },
+        .spark => .{ .guest = try buildSparkSidecar(ctx, config, paths, local, plan.name) },
+    };
+}
+
+fn stageSidecars(ctx: *const Context, config: CommandContext, paths: PlatformPaths, bundle: AppBundlePaths, project: std.Io.Dir, resources: std.Io.Dir) !sidecars.Report {
+    const plans = try ctx.allocator.dupe(sidecars.Plan, config.helpers);
+    var cleanup: std.ArrayList(Context) = .empty;
+    defer for (cleanup.items) |*job| cleanupCliTempDir(job);
+    for (plans) |*plan| {
+        if (plan.runtime == .binary) continue;
+        const root = try sidecars.childDir(ctx.io, project, plan.root);
+        defer root.close(ctx.io);
+        var child = ctx.*;
+        child.project_root = try root.realPathFileAlloc(ctx.io, ".", ctx.allocator);
+        if (!std.mem.eql(u8, child.project_root, ctx.project_root)) try cleanup.append(ctx.allocator, child);
+        plan.artifact = buildSidecar(&child, plan.*, config.build_env, paths, bundle) catch |err| {
+            ctx.writeStderr("hutch electrobun: sidecar {s} ({t}) failed: {t}\n", .{ plan.name, plan.runtime, err });
+            return err;
+        };
+    }
+    return sidecars.stage(ctx.allocator, ctx.io, ctx.target, project, resources, plans);
+}
+
 fn copySidecarSupervisor(ctx: *const Context, core: []const u8, exec_dir: []const u8) !u64 {
     const name = switch (builtin.os.tag) {
         .macos => "libElectrobunSidecars.dylib",
@@ -7097,7 +7147,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
         defer project.close(ctx.io);
         const resources = try std.Io.Dir.openDirAbsolute(ctx.io, bundle.resources_dir, .{ .follow_symlinks = false });
         defer resources.close(ctx.io);
-        const report = sidecars.stage(ctx.allocator, ctx.io, ctx.target, project, resources, config.helpers) catch |err| {
+        const report = stageSidecars(ctx, config, platform_paths, bundle, project, resources) catch |err| {
             ctx.writeStderr("hutch electrobun: could not stage build.sidecars for {s}-{s}: {t}\n", .{ ctx.target.osName(), ctx.target.archName(), err });
             return err;
         };
@@ -9505,7 +9555,14 @@ fn collectWatchRoots(ctx: *const Context, root: std.json.Value) !std.ArrayList([
 
     for (try resolveSidecars(ctx, root)) |plan| {
         const base = try absoluteProjectPath(ctx, plan.root);
-        try appendWatchRoot(ctx, &roots, try std.fs.path.join(ctx.allocator, &.{ base, plan.binary }));
+        if (plan.runtime == .binary) {
+            try appendWatchRoot(ctx, &roots, try std.fs.path.join(ctx.allocator, &.{ base, plan.binary }));
+        } else {
+            var child = ctx.*;
+            child.project_root = base;
+            const helper_roots = try collectWatchRoots(&child, plan.config);
+            for (helper_roots.items) |path| try appendWatchRoot(ctx, &roots, path);
+        }
         for (plan.files) |file| try appendWatchRoot(ctx, &roots, try std.fs.path.join(ctx.allocator, &.{ base, file }));
     }
 

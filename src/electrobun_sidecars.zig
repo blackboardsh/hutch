@@ -1,4 +1,4 @@
-// Custom executable adapter for Electrobun's sidecars.json v1 contract.
+// Build plans and staged artifacts for Electrobun's sidecars.json v1 contract.
 // Configuration and manifest values borrow the command arena.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,14 +11,20 @@ fn eq(a: String, b: String) bool {
     return std.mem.eql(u8, a, b);
 }
 const Launch = struct { allowArgs: bool = false, env: []const String = &.{} };
+pub const Runtime = enum { binary, zig, rust, go, odin, bun, cottontail, spark };
+pub const Guest = struct { executable: String, entrypoint: String, assets: ?String = null };
+pub const Artifact = union(enum) { native: String, guest: Guest };
 pub const Plan = struct {
+    runtime: Runtime = .binary,
+    config: Value = .null,
+    artifact: ?Artifact = null,
     name: String,
     root: String,
     binary: String,
     files: []const String,
     launch: Launch,
 };
-const Entry = struct { runtime: String = "binary", executable: String, launch: Launch };
+const Entry = struct { runtime: String = "binary", executable: String, launch: Launch, entrypoint: ?String = null };
 const Manifest = struct {
     schemaVersion: u32 = 1,
     target: String,
@@ -111,6 +117,33 @@ fn policy(allocator: Allocator, value: ?Value) !Launch {
     return .{ .allowArgs = args.bool, .env = try stringList(allocator, raw.object.get("env"), true) };
 }
 
+fn sourceConfig(allocator: Allocator, runtime: Runtime, raw: Value) !Value {
+    if (raw != .object) return error.InvalidSidecarOptions;
+    const allowed: []const String = switch (runtime) {
+        .go => &.{ "version", "package" },
+        .rust => &.{ "version", "manifest", "binary" },
+        .zig => &.{"version"},
+        .odin => &.{ "version", "entrypoint" },
+        .spark => &.{ "entrypoint", "optimize" },
+        .bun => &.{ "entrypoint", "external", "define", "alias", "minify", "sourcemap", "target" },
+        .cottontail => &.{ "entrypoint", "external", "define", "alias", "minify", "sourcemap", "target", "capabilities", "bytecode" },
+        .binary => unreachable,
+    };
+    for (raw.object.keys(), raw.object.values()) |key, v| {
+        for (allowed) |option| {
+            if (eq(key, option)) break;
+        } else return error.UnknownSidecarOption;
+        if (eq(key, "entrypoint") or eq(key, "manifest")) _ = try projectPath(v);
+        if (eq(key, "version") and (v != .string or v.string.len == 0)) return error.InvalidSidecarVersion;
+    }
+    var build: std.json.ObjectMap = .empty;
+    try build.put(allocator, "mainProcess", .{ .string = @tagName(runtime) });
+    try build.put(allocator, @tagName(runtime), raw);
+    var root: std.json.ObjectMap = .empty;
+    try root.put(allocator, "build", .{ .object = build });
+    return .{ .object = root };
+}
+
 pub fn resolve(allocator: Allocator, target: Target, value: ?Value) ![]const Plan {
     const raw = value orelse return &.{};
     if (raw != .object) return error.InvalidSidecars;
@@ -122,16 +155,25 @@ pub fn resolve(allocator: Allocator, target: Target, value: ?Value) ![]const Pla
         try unique(raw.object.keys()[0..i], name);
         if (entry != .object) return error.InvalidSidecar;
         const obj = entry.object;
-        if (obj.contains("mainProcess")) return error.UnsupportedSourceSidecar;
+        const selector = obj.get("mainProcess");
+        if (selector != null and (selector.? != .string or obj.contains("binary") or eq(selector.?.string, "binary"))) return error.InvalidSidecarSource;
+        const input = if (selector) |v| v.string else "binary";
+        const runtime = if (eq(input, "hop")) Runtime.spark else std.meta.stringToEnum(Runtime, input) orelse return error.InvalidSidecarSource;
         for (obj.keys()) |key| {
-            if (!eq(key, "root") and !eq(key, "binary") and !eq(key, "files") and !eq(key, "launch")) return error.UnknownSidecarOption;
+            if (!eq(key, "root") and !eq(key, input) and !eq(key, "mainProcess") and !eq(key, "files") and !eq(key, "launch")) return error.UnknownSidecarOption;
         }
-        const binary = try binaryFor(obj.get("binary") orelse return error.MissingSidecarBinary, selected);
+        const binary = if (runtime == .binary) try binaryFor(obj.get("binary") orelse return error.MissingSidecarBinary, selected) else if (builtin.os.tag == .windows) try std.mem.concat(allocator, u8, &.{ name, ".exe" }) else name;
         if (builtin.os.tag == .windows and !std.ascii.endsWithIgnoreCase(binary, ".exe")) return error.InvalidWindowsSidecarExecutable;
         const root = obj.get("root") orelse Value{ .string = "." };
         const files = try stringList(allocator, obj.get("files"), false);
-        try unique(files, binary);
+        try unique(files, switch (runtime) {
+            .spark => "main.wasm",
+            .bun, .cottontail => "index.js",
+            else => binary,
+        });
         plans[i] = .{
+            .runtime = runtime,
+            .config = if (runtime == .binary) .null else try sourceConfig(allocator, runtime, obj.get(input) orelse .{ .object = .empty }),
             .name = name,
             .root = if (root == .string and eq(root.string, ".")) "." else try projectPath(root),
             .binary = binary,
@@ -197,7 +239,7 @@ fn matches(io: std.Io, file: std.Io.File, size: u64, os: std.Target.Os.Tag, arch
     }
 }
 
-fn childDir(io: std.Io, root: Dir, path: String) !Dir {
+pub fn childDir(io: std.Io, root: Dir, path: String) !Dir {
     var current = try root.openDir(io, ".", .{});
     errdefer current.close(io);
     var parts = std.mem.splitScalar(u8, path, '/');
@@ -214,6 +256,17 @@ fn stageFile(io: std.Io, root: Dir, dest: Dir, path: String, target: ?Target) !u
     const parent = try childDir(io, root, std.fs.path.dirname(path) orelse ".");
     defer parent.close(io);
     const name = std.fs.path.basename(path);
+    return copyAs(io, parent, name, dest, path, target);
+}
+
+fn copyArtifact(io: std.Io, source: String, dest: Dir, path: String, target: ?Target) !u64 {
+    if (!std.fs.path.isAbsolute(source)) return error.InvalidSidecarArtifact;
+    const parent = try Dir.openDirAbsolute(io, std.fs.path.dirname(source) orelse return error.InvalidSidecarArtifact, .{});
+    defer parent.close(io);
+    return copyAs(io, parent, std.fs.path.basename(source), dest, path, target);
+}
+
+fn copyAs(io: std.Io, parent: Dir, name: String, dest: Dir, path: String, target: ?Target) !u64 {
     if ((try parent.statFile(io, name, .{ .follow_symlinks = false })).kind != .file) return error.InvalidSidecarFile;
     const input = try parent.openFile(io, name, .{ .follow_symlinks = false });
     defer input.close(io);
@@ -241,6 +294,22 @@ fn stageFile(io: std.Io, root: Dir, dest: Dir, path: String, target: ?Target) !u
     return bytes;
 }
 
+fn stageAssets(allocator: Allocator, io: std.Io, from: String, dest: Dir) !u64 {
+    const root = try Dir.openDirAbsolute(io, from, .{ .iterate = true, .follow_symlinks = false });
+    defer root.close(io);
+    var bytes: u64 = 0;
+    var walker = try root.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        switch (entry.kind) {
+            .directory => try dest.createDirPath(io, entry.path),
+            .file => bytes += try copyAs(io, entry.dir, entry.basename, dest, entry.path, null),
+            else => return error.InvalidSidecarRuntimeAsset,
+        }
+    }
+    return bytes;
+}
+
 pub const Report = struct { helper_bytes: []const u64 = &.{}, total_bytes: u64 = 0 };
 
 pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, resources: Dir, plans: []const Plan) !Report {
@@ -254,21 +323,44 @@ pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, res
     {
         const dir = try resources.openDir(io, temp, .{ .follow_symlinks = false });
         defer dir.close(io);
+        var shared: std.json.ArrayHashMap(String) = .{};
         for (plans, sizes) |plan, *size| {
             const source = try childDir(io, project, plan.root);
             defer source.close(io);
             try dir.createDir(io, plan.name, .default_dir);
             const dest = try dir.openDir(io, plan.name, .{ .follow_symlinks = false });
             defer dest.close(io);
-            size.* = try stageFile(io, source, dest, plan.binary, target);
+            var entry = Entry{ .runtime = @tagName(plan.runtime), .launch = plan.launch, .executable = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ plan.name, plan.binary }) };
+            if (plan.runtime == .binary) {
+                size.* = try stageFile(io, source, dest, plan.binary, target);
+            } else switch (plan.artifact orelse return error.MissingSidecarArtifact) {
+                .native => |file| size.* = try copyArtifact(io, file, dest, plan.binary, target),
+                .guest => |guest| {
+                    const module = if (plan.runtime == .spark) "main.wasm" else "index.js";
+                    entry.entrypoint = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ plan.name, module });
+                    size.* = try copyArtifact(io, guest.entrypoint, dest, module, null);
+                    const group = if (plan.runtime == .cottontail) try std.fmt.allocPrint(allocator, "_runtimes/cottontail-{s}", .{plan.name}) else "_runtimes";
+                    const filename = try std.mem.concat(allocator, u8, &.{ @tagName(plan.runtime), if (builtin.os.tag == .windows) ".exe" else "" });
+                    entry.executable = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ group, filename });
+                    const cached = try shared.map.getOrPut(allocator, entry.executable);
+                    if (cached.found_existing) {
+                        if (!eq(cached.value_ptr.*, guest.executable) or guest.assets != null) return error.ConflictingSidecarRuntime;
+                    } else {
+                        cached.value_ptr.* = guest.executable;
+                        size.* += try copyArtifact(io, guest.executable, dir, entry.executable, target);
+                        if (guest.assets) |assets| {
+                            const runtime_dir = try dir.openDir(io, group, .{});
+                            defer runtime_dir.close(io);
+                            size.* += try stageAssets(allocator, io, assets, runtime_dir);
+                        }
+                    }
+                },
+            }
             for (plan.files) |path| size.* += try stageFile(io, source, dest, path, null);
             total += size.*;
-            try manifest.sidecars.map.put(allocator, plan.name, .{
-                .launch = plan.launch,
-                .executable = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ plan.name, plan.binary }),
-            });
+            try manifest.sidecars.map.put(allocator, plan.name, entry);
         }
-        const json = try std.json.Stringify.valueAlloc(allocator, manifest, .{});
+        const json = try std.json.Stringify.valueAlloc(allocator, manifest, .{ .emit_null_optional_fields = false });
         if (json.len >= 1024 * 1024) return error.SidecarManifestTooLarge;
         const output = try dir.createFile(io, "sidecars.json", .{ .exclusive = true });
         defer output.close(io);
@@ -327,7 +419,7 @@ test "target map matches the Electrobun fixture and launch permissions default t
     const entry = Entry{ .executable = try std.fmt.allocPrint(a, "{s}/{s}", .{ plan.name, plan.binary }), .launch = plan.launch };
     try std.testing.expectEqualStrings(
         \\{"runtime":"binary","executable":"converter/convert.exe","launch":{"allowArgs":false,"env":[]}}
-    , try std.json.Stringify.valueAlloc(a, entry, .{}));
+    , try std.json.Stringify.valueAlloc(a, entry, .{ .emit_null_optional_fields = false }));
 }
 
 test "reject invalid declarations before staging any sidecars" {
@@ -335,7 +427,7 @@ test "reject invalid declarations before staging any sidecars" {
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]struct { String, anyerror }{
-        .{ "{\"a\":{\"mainProcess\":\"bun\"}}", error.UnsupportedSourceSidecar },
+        .{ "{\"a\":{\"mainProcess\":\"node\"}}", error.InvalidSidecarSource },
         .{ "{\"a\":{\"binary\":\"x.exe\",\"rust\":{}}}", error.UnknownSidecarOption },
         .{ "{\"a\":{\"binary\":{}}}", error.MissingSidecarTarget },
         .{ "{\"a\":{\"binary\":{\"win-32\":\"x\"}}}", error.InvalidSidecarTarget },
