@@ -4142,6 +4142,7 @@ fn annotateFlatpakPayloadMetadata(ctx: *const Context, payload_path: []const u8)
         if (file.clear_base_url) {
             try parsed.object.put(ctx.allocator, "baseUrl", .{ .string = "" });
         }
+        _ = parsed.object.swapRemove("managedUpdateControls");
         try parsed.object.put(ctx.allocator, "packaging", .{ .string = "flatpak" });
         try parsed.object.put(ctx.allocator, "selfExtraction", .{ .bool = false });
         try parsed.object.put(ctx.allocator, "electrobunUpdater", .{ .string = "unsupported" });
@@ -6943,6 +6944,8 @@ test "Spark sidecars isolate modules and need no view, UI runner or project comp
     );
     try std.testing.expectError(error.InvalidSidecarPath, buildSparkSidecar(&ctx, invalid, paths, bundle, "outside"));
     for ([_][]const u8{
+        \\{"build":{"spark":{"managedUpdateControls":true}}}
+        ,
         \\{"build":{"spark":{"view":"index.html"}}}
         ,
         \\{"build":{"spark":{"optimize":"releaseFast"}}}
@@ -11479,6 +11482,68 @@ test "bundled CEF layouts match the native wrapper contract" {
     }
 }
 
+fn sparkManagedUpdateControls(ctx: *const Context, config: CommandContext, main_process: MainProcess) !bool {
+    if (main_process != .spark or config.build_env == .dev) return false;
+    const build = getObjectField(config.root, "build") orelse return false;
+    const spark = getObjectFieldFromObject(build, "spark") orelse return false;
+    if (!getBoolFieldFromObject(spark, "managedUpdateControls") or releaseManagedConfig(config.root) == null) return false;
+    // Use the installed app's URL rules, including verified custom domains.
+    // External and disabled update authorities have no direct update URL.
+    return (try releaseBaseUrl(ctx, config.root)).len != 0;
+}
+
+test "Spark managed update controls require explicit opt-in and direct managed release metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const ctx = Context{
+        .init = undefined,
+        .io = std.testing.io,
+        .allocator = allocator,
+        .environ_map = &environment,
+        .self_exe_path = "",
+        .cottontail_home = "",
+        .cottontail_binary = "",
+        .project_root = "",
+    };
+    const Case = struct {
+        channel: BuildEnvironment = .stable,
+        process: []const u8 = "spark",
+        spark: []const u8 = "{\"managedUpdateControls\":true}",
+        release: []const u8 = "{\"managed\":{\"appId\":\"app_test\"}}",
+        enabled: bool = false,
+    };
+    for ([_]Case{
+        .{ .channel = .canary, .enabled = true },
+        .{ .release = "{\"managed\":{\"appId\":\"app_test\"},\"updateAuthority\":\"direct\",\"baseUrl\":\"https://updates.example.test\"}", .enabled = true },
+        .{ .channel = .dev },
+        .{ .process = "bun" },
+        .{ .process = "hop" },
+        .{ .spark = "{}" },
+        .{ .spark = "{\"managedUpdateControls\":false}" },
+        .{ .spark = "{\"managedUpdateControls\":\"true\"}" },
+        .{ .release = "{}" },
+        .{ .release = "{\"baseUrl\":\"https://static.example.test\"}" },
+        .{ .release = "{\"managed\":{\"appId\":\"app_test\"},\"updateAuthority\":\"external\"}" },
+        .{ .release = "{\"managed\":{\"appId\":\"app_test\"},\"updateAuthority\":\"none\"}" },
+    }) |case| {
+        const raw = try std.fmt.allocPrint(allocator,
+            \\{{"build":{{"mainProcess":"{s}","spark":{s}}},"release":{s}}}
+        , .{ case.process, case.spark, case.release });
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, raw, .{});
+        const json = try bundledRuntimeMetadataJson(&ctx, .{ .raw_json = raw, .root = root, .build_env = case.channel }, .{ .electrobun_version = "2.0.0", .bun_runtime_version = "1.3.0" });
+        const metadata = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        const controls = metadata.object.get("managedUpdateControls");
+        if (case.enabled) {
+            try std.testing.expect(controls != null and controls.? == .bool and controls.?.bool);
+        } else {
+            try std.testing.expect(controls == null);
+        }
+    }
+}
+
 fn bundledRuntimeMetadataJson(
     ctx: *const Context,
     config: CommandContext,
@@ -11525,6 +11590,9 @@ fn bundledRuntimeMetadataJson(
     try metadata.put(ctx.allocator, "availableRenderers", .{ .array = available_renderers });
     try metadata.put(ctx.allocator, "buildEnvironment", .{ .string = buildEnvironmentName(config.build_env) });
     try metadata.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
+    if (try sparkManagedUpdateControls(ctx, config, main_process)) {
+        try metadata.put(ctx.allocator, "managedUpdateControls", .{ .bool = true });
+    }
     if (getObjectField(config.root, "insights")) |settings| {
         var insights = try managedPublicMetadata(ctx, settings);
         // The same app's Insights requests may use its custom managed origin.
@@ -14027,7 +14095,7 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try std.fs.path.join(allocator, &.{ staged_payload, "Resources", "build.json" }),
-        .data = "{\"mainProcess\":\"cottontail\"}",
+        .data = "{\"mainProcess\":\"spark\",\"managedUpdateControls\":true}",
     });
 
     const config_json =
@@ -14035,7 +14103,7 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
         \\  "app": {"name":"Archive App","description":"Archive fixture","identifier":"com.example.ArchiveApp","version":"1.0.0"},
         \\  "build": {
         \\    "artifactFolder":"dist-artifacts",
-        \\    "mainProcess":"cottontail",
+        \\    "mainProcess":"spark",
         \\    "linux":{"flatpak":{"enabled":true,"outputPath":"flatpak-mvp"}}
         \\  }
         \\}
@@ -14086,6 +14154,15 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
     );
     try std.testing.expect(std.mem.indexOf(u8, desktop, "Exec=launcher\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, desktop, "Icon=com.example.ArchiveApp\n") != null);
+
+    const build_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        try std.fs.path.join(allocator, &.{ output_root, "payload", "Resources", "build.json" }),
+        allocator,
+        .limited(4096),
+    );
+    const build = try std.json.parseFromSliceLeaky(std.json.Value, allocator, build_bytes, .{});
+    try std.testing.expect(build.object.get("managedUpdateControls") == null);
 
     const version_bytes = try std.Io.Dir.cwd().readFileAlloc(
         io,

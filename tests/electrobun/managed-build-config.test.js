@@ -53,3 +53,14 @@ test("static-host build preparation retains the existing base URL default and ar
   assert.equal(config.release.baseUrl, "https://static.example.test/releases/");
   assert.equal(Object.hasOwn(config.release, "managed"), false);
 });
+
+test("Spark update controls require an explicit setting through config loading", t => {
+  for (const value of [undefined, false, true, "true"]) {
+    const config = loadBuildConfig(t, {
+      build: { spark: { managedUpdateControls: value } },
+      release: { managed: { appId: "app_build_test" } },
+    });
+    assert.equal(config.build.mainProcess, "spark");
+    assert.equal(config.build.spark.managedUpdateControls, value);
+  }
+});

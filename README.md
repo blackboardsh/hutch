@@ -471,6 +471,15 @@ Insights is independent of the updater.
 Future externally distributed builds can set `release.updateAuthority` to
 `"external"` or `"none"` to disable direct update downloads while retaining Insights.
 
+For a Spark desktop app, set `build.spark.managedUpdateControls: true` in
+`electrobun.config.ts` to enable the template’s check, download, and restart
+controls. Hutch writes `managedUpdateControls: true` to `Resources/build.json`
+only for Canary and Stable builds with `release.managed.appId` and direct
+update authority (the default). Verified custom domains work too. Set the
+option to `false` or omit it to leave the controls off. Development builds,
+self-hosted releases, external or disabled updates, and Flatpak packages omit
+the flag. Spark sidecars do not accept this desktop option.
+
 A custom domain is optional. After registering and verifying its hostname in
 Dash, set it alongside the managed app ID:
 
