@@ -310,6 +310,29 @@ fn stageAssets(allocator: Allocator, io: std.Io, from: String, dest: Dir) !u64 {
     return bytes;
 }
 
+// Adapters may make distinct temporary copies of one pinned runtime.
+// Compare those incrementally rather than retaining complete executables.
+fn sameRuntime(io: std.Io, a: String, b: String) !bool {
+    if (eq(a, b)) return true;
+    const lhs = try Dir.openFileAbsolute(io, a, .{ .follow_symlinks = false });
+    defer lhs.close(io);
+    const rhs = try Dir.openFileAbsolute(io, b, .{ .follow_symlinks = false });
+    defer rhs.close(io);
+    const size = (try lhs.stat(io)).size;
+    if (size != (try rhs.stat(io)).size) return false;
+    var left: [16384]u8 = undefined;
+    var right: [16384]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < size) {
+        const n: usize = @intCast(@min(size - offset, left.len));
+        if (try lhs.readPositionalAll(io, left[0..n], offset) != n or
+            try rhs.readPositionalAll(io, right[0..n], offset) != n or
+            !eq(left[0..n], right[0..n])) return false;
+        offset += n;
+    }
+    return true;
+}
+
 pub const Report = struct { helper_bytes: []const u64 = &.{}, total_bytes: u64 = 0 };
 
 pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, resources: Dir, plans: []const Plan) !Report {
@@ -344,7 +367,7 @@ pub fn stage(allocator: Allocator, io: std.Io, target: Target, project: Dir, res
                     entry.executable = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ group, filename });
                     const cached = try shared.map.getOrPut(allocator, entry.executable);
                     if (cached.found_existing) {
-                        if (!eq(cached.value_ptr.*, guest.executable) or guest.assets != null) return error.ConflictingSidecarRuntime;
+                        if (guest.assets != null or !try sameRuntime(io, cached.value_ptr.*, guest.executable)) return error.ConflictingSidecarRuntime;
                     } else {
                         cached.value_ptr.* = guest.executable;
                         size.* += try copyArtifact(io, guest.executable, dir, entry.executable, target);
@@ -472,4 +495,43 @@ test "empty, malformed and linked payloads leave no partial staging files" {
     }
     try std.testing.expectError(error.FileNotFound, dir.statFile(io, ".hutch-sidecars", .{}));
     try std.testing.expectError(error.FileNotFound, dir.statFile(io, "sidecars", .{}));
+}
+
+test "source adapters share compatible runtimes, stage native outputs and isolate guest assets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const raw = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"one":{"mainProcess":"bun"},"two":{"mainProcess":"bun"},"three":{"mainProcess":"cottontail"},"four":{"mainProcess":"hop","hop":{"entrypoint":"worker.ts"}},"native":{"mainProcess":"zig"}}
+    , .{});
+    const plans = try a.dupe(Plan, try resolve(a, .native(), raw));
+    try std.testing.expectEqual(Runtime.spark, plans[3].runtime);
+    const exe = try std.process.executablePathAlloc(io, a);
+    try Dir.cwd().copyFile(exe, dir, "copy", io, .{});
+    try dir.writeFile(io, .{ .sub_path = "index.js", .data = "hello" });
+    try dir.createDirPath(io, "capabilities/cottontail-core");
+    try dir.writeFile(io, .{ .sub_path = "capabilities/cottontail-core/data", .data = "assets" });
+    const copy = try dir.realPathFileAlloc(io, "copy", a);
+    const entry = try dir.realPathFileAlloc(io, "index.js", a);
+    const assets = try dir.realPathFileAlloc(io, "capabilities", a);
+    for (plans[0..4], 0..) |*plan, i| plan.artifact = .{ .guest = .{
+        .executable = if (i == 1) copy else exe,
+        .entrypoint = entry,
+        .assets = if (i == 2) assets else null,
+    } };
+    plans[4].artifact = .{ .native = exe };
+    const report = try stage(a, io, .native(), dir, dir, plans);
+    try std.testing.expectEqual(@as(u64, 5), report.helper_bytes[1]);
+    const json = try dir.readFileAlloc(io, "sidecars/sidecars.json", a, .limited(4096));
+    const manifest = try std.json.parseFromSliceLeaky(Manifest, a, json, .{});
+    try std.testing.expectEqualStrings(manifest.sidecars.map.get("one").?.executable, manifest.sidecars.map.get("two").?.executable);
+    try std.testing.expectEqualStrings("two/index.js", manifest.sidecars.map.get("two").?.entrypoint.?);
+    try std.testing.expectEqualStrings("four/main.wasm", manifest.sidecars.map.get("four").?.entrypoint.?);
+    try std.testing.expectEqualStrings("zig", manifest.sidecars.map.get("native").?.runtime);
+    try std.testing.expectEqualStrings("assets", try dir.readFileAlloc(io, "sidecars/_runtimes/cottontail-three/cottontail-core/data", a, .limited(8)));
+    try std.testing.expect(!try sameRuntime(io, copy, entry));
 }
