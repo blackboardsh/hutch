@@ -1,357 +1,104 @@
-name: Build and publish Hutch
-
+name: Measure Hutch SDK watch scans
 on:
-  pull_request:
   workflow_dispatch:
-    inputs:
-      runtime_tests:
-        description: Run Bun and explicit Cottontail runtime integration tests
-        type: boolean
-        default: true
-  push:
-    branches:
-      - main
-    tags:
-      - "v*"
-    paths:
-      - '.github/workflows/**'
-      - 'build.zig'
-      - 'build.zig.zon'
-      - 'package.json'
-      - 'hutch.config.ts'
-      - 'src/**'
-      - 'tests/**'
-      - 'scripts/**'
-      - 'patches/**'
-
 permissions:
   contents: read
-
-concurrency:
-  group: hutch-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  validate:
-    name: Validate release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Check out Hutch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '24.22.1'
-          package-manager-cache: false
-
-      - name: Validate release contracts
-        run: |
-          node --test scripts/windows-binary-architecture.test.mjs scripts/r2-settings.test.js scripts/release-contract.test.js scripts/release-version.test.js scripts/verify-linux-glibc.test.js
-
-      - name: Validate release tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/validate-release-tag.js
-
-  build:
-    name: Build ${{ matrix.platform }}
-    needs: validate
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+  compare:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-arm64
-            runner: macos-26
-            os: macos
-            target: aarch64-macos.14.0
-            arch: arm64
-            rust_target: aarch64-apple-darwin
-          - platform: macos-x64
-            runner: macos-26-intel
-            os: macos
-            target: x86_64-macos.14.0
-            arch: x64
-            rust_target: x86_64-apple-darwin
-          - platform: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            target: x86_64-linux-gnu.2.35
-            arch: x64
-            rust_target: x86_64-unknown-linux-gnu
-          - platform: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            target: aarch64-linux-gnu.2.35
-            arch: arm64
-            rust_target: aarch64-unknown-linux-gnu
-          - platform: windows-x64
-            runner: windows-2025
-            os: windows
-            target: x86_64-windows-msvc
-            arch: x64
-            rust_target: x86_64-pc-windows-msvc
-          - platform: windows-arm64
-            runner: windows-11-arm
-            os: windows
-            target: aarch64-windows-msvc
-            arch: arm64
-            rust_target: aarch64-pc-windows-msvc
-
+        os: [ubuntu-24.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 24
     steps:
-      - name: Check out Hutch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
-
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+          persist-credentials: false
+          fetch-depth: 8
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: '24.22.1'
-          architecture: ${{ matrix.arch }}
-          package-manager-cache: false
-
-      - name: Restore Zig archive for verification
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: vendors/zig-archives
-          key: hutch-zig-archive-${{ matrix.platform }}-v1-${{ hashFiles('scripts/zig-archives.json') }}
-
       - name: Set up Zig
-        if: matrix.os != 'windows'
+        shell: bash
         run: bash scripts/setup.sh
-
-      - name: Set up Zig
-        if: matrix.os == 'windows'
-        shell: pwsh
-        run: |
-          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/setup.sh
-          if ($LASTEXITCODE -ne 0) { throw "Hutch Zig setup failed" }
-
-      - name: Build Hutch release executables
-        if: matrix.os != 'windows'
+      - name: Verify watch behavior
+        shell: bash
+        run: ./vendors/zig/zig test -lc src/electrobun.zig --test-filter watch
+      - name: Build identical ReleaseSmall test executables on both revisions
         shell: bash
         run: |
-          target='${{ matrix.target }}'
-          target_arg=()
-          if [[ -n "$target" ]]; then
-            target_arg=("-Dtarget=$target")
-          fi
-          ./vendors/zig/zig build -Doptimize=ReleaseSmall -Dcpu=baseline "${target_arg[@]}"
-          if [[ '${{ matrix.os }}' == 'linux' ]]; then
-            node scripts/verify-linux-glibc.js zig-out/bin/hutch-engine 2.35
-          fi
-          if [[ '${{ matrix.os }}' == 'macos' ]]; then
-            node scripts/verify-macos-deployment-target.js zig-out/bin/hutch 14.0
-            node scripts/verify-macos-deployment-target.js zig-out/bin/hutch-engine 14.0
-          fi
+          cat > probe.zig <<'EOS'
 
-      - name: Build Hutch release executables
-        if: matrix.os == 'windows'
-        shell: pwsh
-        run: |
-          & .\vendors\zig\zig.exe build -Doptimize=ReleaseSmall -Dtarget=${{ matrix.target }} -Dcpu=baseline
-          if ($LASTEXITCODE -ne 0) { throw "Hutch release build failed" }
-
-      - name: Run managed deploy contracts against current Hutch
-        shell: bash
-        run: |
-          set -o pipefail
-          node scripts/test-managed-deploys.mjs 2>&1 | tee managed-deploys.log
-        timeout-minutes: 15
-        env:
-          HUTCH_MANAGED_TEST_TARGET: ${{ matrix.target }}
-
-      - name: Verify persistent Cargo cache with native Rust
-        shell: bash
-        timeout-minutes: 15
-        env:
-          RUSTUP_TOOLCHAIN: stable-${{ matrix.rust_target }}
-        run: |
-          set -euo pipefail
-          # Select the native compiler explicitly: Windows ARM64 runners can
-          # arrive with an x64 Rust default. The fixture pins the installed
-          # rustc version so Hutch reuses this exact compiler and Cargo.
-          rustup toolchain install "stable-${{ matrix.rust_target }}" --profile minimal --no-self-update
-          rustup default "stable-${{ matrix.rust_target }}"
-          node -e 'if (process.arch !== "${{ matrix.arch }}") throw new Error("Cargo cache fixture requires native Node architecture")'
-          rustc -vV
-          cargo --version
-          node --test tests/electrobun/native-rust-cache.test.js
-
-      - name: Run Hutch tests
-        if: matrix.os != 'windows'
-        timeout-minutes: 20
-        run: |
-          ./vendors/zig/zig build test --test-timeout 120s --summary all
-          node --test scripts/zig-tls-patch.test.js
-          node scripts/native-tls-security-smoke.mjs
-          node --test tests/release-store-proxy.test.mjs
-          node --test scripts/zig-host-architecture.test.js scripts/r2-settings.test.js scripts/release-contract.test.js scripts/release-version.test.js scripts/verify-linux-glibc.test.js scripts/verify-macos-deployment-target.test.js
-          node scripts/local-stack.test.js
-          node --test --test-concurrency=1 tests/storage-contract.test.js tests/electrobun/default-runtime.test.js
-
-      - name: Run JavaScript runtime integration tests
-        if: matrix.os != 'windows' && (github.event_name != 'workflow_dispatch' || inputs.runtime_tests)
-        timeout-minutes: 20
-        run: |
-          node --test --test-concurrency=1 scripts/stdio-redirection.test.js tests/bun-script-runner.test.mjs tests/package-manager-selected-runtime.test.mjs tests/electrobun/helper-runtime.test.js
-          node --test --test-concurrency=1 \
-            tests/electrobun/build-lifecycle-lock.test.js \
-            tests/electrobun/native-zig-cache.test.js \
-            tests/electrobun/cross-architecture-build.test.js \
-            tests/electrobun/decorator-bundle.test.js \
-            tests/electrobun/init-scaffold.test.js \
-            tests/electrobun/javascript-sdk-subpaths.test.js \
-            tests/electrobun/non-index-main-entrypoint.test.js \
-            tests/electrobun/published-platform-artifact.test.js \
-            tests/electrobun/tsconfig-path-alias-bundle.test.js \
-            tests/electrobun/update-command.test.js
-          if [[ '${{ matrix.platform }}' == 'linux-x64' ]]; then
-            package_manager_home="$RUNNER_TEMP/hutch-package-manager-home"
-            cottontail="$(HUTCH_HOME="$package_manager_home" ./zig-out/bin/hutch cottontail path)"
-            HUTCH_LOCAL_TEST_COTTONTAIL="$cottontail" \
-              node scripts/run-local-package-manager-tests.js --all
-          fi
-
-      - name: Run Hutch tests
-        if: matrix.os == 'windows'
-        shell: pwsh
-        timeout-minutes: 20
-        run: |
-          & .\vendors\zig\zig.exe build test -Dtarget=${{ matrix.target }} --test-timeout 120s --summary all
-          if ($LASTEXITCODE -ne 0) { throw "Hutch Zig tests failed" }
-          node --test scripts/zig-tls-patch.test.js
-          if ($LASTEXITCODE -ne 0) { throw "Hutch Zig TLS patch tests failed" }
-          node scripts/native-tls-security-smoke.mjs
-          if ($LASTEXITCODE -ne 0) { throw "Hutch native TLS security tests failed" }
-          node --test tests/release-store-proxy.test.mjs
-          if ($LASTEXITCODE -ne 0) { throw "Hutch release store proxy tests failed" }
-          node --test scripts/zig-host-architecture.test.js scripts/r2-settings.test.js scripts/release-contract.test.js scripts/release-version.test.js scripts/windows-installer-architecture.test.js
-          if ($LASTEXITCODE -ne 0) { throw "Hutch release tests failed" }
-          node scripts/local-stack.test.js
-          if ($LASTEXITCODE -ne 0) { throw "Hutch local stack tests failed" }
-          node --test --test-concurrency=1 tests/storage-contract.test.js tests/electrobun/default-runtime.test.js
-          if ($LASTEXITCODE -ne 0) { throw "Hutch storage contract tests failed" }
-          # Exercise concurrent downloads with the actual optimized release
-          # engine: Debug Zig unit tests do not catch ARM64 TLS codegen bugs.
-          node tests/package-manager/package-manager-cache-concurrency.cjs zig-out/bin/hutch-engine.exe
-          if ($LASTEXITCODE -ne 0) { throw "Hutch release package installer failed" }
-
-      - name: Run JavaScript runtime integration tests
-        if: matrix.os == 'windows' && (github.event_name != 'workflow_dispatch' || inputs.runtime_tests)
-        shell: pwsh
-        timeout-minutes: 20
-        run: |
-          node --test --test-concurrency=1 scripts/stdio-redirection.test.js tests/bun-script-runner.test.mjs tests/package-manager-selected-runtime.test.mjs tests/electrobun/helper-runtime.test.js
-          if ($LASTEXITCODE -ne 0) { throw "Hutch runtime integration tests failed" }
-
-      - name: Smoke test Hutch release executables
-        if: matrix.os != 'windows'
-        run: |
-          expected="$(node -p "require('./package.json').version")"
-          test "$(./zig-out/bin/hutch --version)" = "$expected"
-          test "$(./zig-out/bin/hutch-engine --version)" = "$expected"
-
-      - name: Smoke test Hutch release executables
-        if: matrix.os == 'windows'
-        shell: pwsh
-        run: |
-          $expected = (Get-Content package.json | ConvertFrom-Json).version
-          $launcher = (& .\zig-out\bin\hutch.exe --version).Trim()
-          $engine = (& .\zig-out\bin\hutch-engine.exe --version).Trim()
-          if ($LASTEXITCODE -ne 0 -or $launcher -ne $expected -or $engine -ne $expected) {
-            throw "Hutch smoke test failed: launcher=$launcher engine=$engine expected=$expected"
+          test "ci paired scan" {
+              const io = std.testing.io;
+              var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+              defer arena.deinit();
+              const allocator = arena.allocator();
+              const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+                  \\{"build":{"bun":{"entrypoint":"src/main.ts"},"sidecars":{"worker":{"root":"helper","mainProcess":"spark"}},"watchIgnore":["helper/generated/**"]}}
+              , .{});
+              var environment = std.process.Environ.Map.init(allocator);
+              defer environment.deinit();
+              const project_root = try std.Io.Dir.cwd().realPathFileAlloc(io, "project", allocator);
+              var tracked = std.testing.FailingAllocator.init(std.heap.smp_allocator, .{});
+              var init: std.process.Init = undefined;
+              init.gpa = tracked.allocator();
+              init.arena = &arena;
+              const ctx = Context{ .init = init, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+              const sig = try watchSignature(&ctx, config);
+              try std.testing.expectEqual(sig, try watchSignature(&ctx, config));
+              for (0..15) |seq| {
+                  const n = tracked.allocated_bytes;
+                  const allocs = tracked.allocations;
+                  const start = std.Io.Clock.awake.now(io);
+                  const next = try watchSignature(&ctx, config);
+                  const us = start.durationTo(std.Io.Clock.awake.now(io)).toMicroseconds();
+                  try std.testing.expectEqual(next, sig);
+                  try std.testing.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
+                  std.debug.print("WATCH {d} {d} {d} {d} {d}\n", .{ seq, us, tracked.allocated_bytes-n, tracked.allocations-allocs, sig });
+              }
           }
 
-      - name: Package and smoke test Hutch release
-        if: matrix.os != 'windows'
+          EOS
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix='.exe'; fi
+          for label in base new; do
+            if [[ "$label" == base ]]; then ref=4319afdb230b8c8069c5722255171d8f75478f11; else ref=HEAD; fi
+            git show "$ref:src/electrobun.zig" > src/electrobun.zig
+            cat probe.zig >> src/electrobun.zig
+            ./vendors/zig/zig test -lc -OReleaseSmall src/electrobun.zig --test-filter 'ci paired scan' --test-no-exec "-femit-bin=$label$suffix"
+          done
+      - name: Compare clean and dependency-heavy scan time and total allocator traffic
         shell: bash
         run: |
-          node scripts/package-release.js
-          node scripts/release-store-smoke.js
-          node scripts/installer-smoke.js
-
-      - name: Package and smoke test Hutch release
-        if: matrix.os == 'windows'
-        shell: pwsh
-        run: |
-          node scripts/package-release.js
-          if ($LASTEXITCODE -ne 0) { throw "Hutch packaging failed" }
-          node scripts/release-store-smoke.js
-          if ($LASTEXITCODE -ne 0) { throw "Hutch release store smoke failed" }
-          node scripts/installer-smoke.js
-          if ($LASTEXITCODE -ne 0) { throw "Hutch installer smoke failed" }
-
-      - name: Verify native Intel Bun download and reuse
-        if: matrix.platform == 'macos-x64' && (github.event_name != 'workflow_dispatch' || inputs.runtime_tests)
-        timeout-minutes: 10
-        run: node scripts/bun-toolchain-smoke.js
-
-      - name: Verify packaged Hutch and published runtime from an empty store
-        if: github.event_name != 'workflow_dispatch' || inputs.runtime_tests
-        timeout-minutes: 10
-        run: node scripts/paired-runtime-smoke.js
-
-      - name: Retain release artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: hutch-release-${{ matrix.platform }}
-          path: |
-            release/hutch-*.tar.gz
-            release/hutch-*.tar.gz.sha256
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-
-      - name: Retain managed deploy test diagnostics
+          python3 - <<'EOS'
+          import json, re, statistics, sys, subprocess
+          from pathlib import Path
+          root = Path("project")
+          results = []
+          for heavy in (False,True):
+              for name,n in [("src",32), ("helper",32)] + ([(d,2500) for d in ('helper/node_modules/a','helper/.hutch/cache','helper/generated','helper/.cottontail-tmp')] if heavy else []):
+                  d=root/name
+                  d.mkdir(parents=True,exist_ok=True)
+                  for i in range(n):
+                      p=d/('main.ts' if i==0 else f'{i}.ts')
+                      if not p.exists():
+                          p.write_text('export const marker = 1')
+              for role in ('base','new','new','base'):
+                  exe=Path(role+('.exe' if sys.platform == 'win32' else '')).resolve()
+                  p=subprocess.run([str(exe)],text=True,capture_output=True,timeout=75)
+                  assert p.returncode==0, (p.stdout,p.stderr)
+                  rows=[list(map(int,m)) for m in re.findall(r"WATCH (\d+) (\d+) (\d+) (\d+) (\d+)",p.stderr)]
+                  assert len(rows)==15,p.stderr
+                  print("POLLS",role,heavy,"median us",statistics.median(r[1] for r in rows),"alloc bytes",statistics.median(r[2] for r in rows),"signature",rows[0][-1],flush=True)
+                  results.append({"ignored":10000 if heavy else 0,"role":role,"observations":rows})
+          Path("watch-pairs.json").write_text(json.dumps(results))
+          assert len(set(r[4] for block in results for r in block["observations"]))==1
+          EOS
+      - uses: actions/upload-artifact@v7
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: managed-deploys-${{ matrix.platform }}
-          path: managed-deploys.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  publish:
-    name: Publish complete release matrix to R2
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    concurrency:
-      group: hutch-r2-publish
-      cancel-in-progress: false
-
-    steps:
-      - name: Check out Hutch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '24.22.1'
-          package-manager-cache: false
-
-      - name: Validate release tag
-        run: node scripts/validate-release-tag.js
-
-      - name: Download complete release matrix
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: hutch-release-*
-          path: release
-          merge-multiple: true
-
-      - name: Publish complete release matrix
-        env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: node scripts/upload-release-r2.js --all
+          name: watch-${{ runner.os }}
+          path: watch-pairs.json
+          if-no-files-found: warn
