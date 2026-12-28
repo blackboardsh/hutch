@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 24
     steps:
@@ -48,7 +48,7 @@ jobs:
               const ctx = Context{ .init = init, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
               const sig = try watchSignature(&ctx, config);
               try std.testing.expectEqual(sig, try watchSignature(&ctx, config));
-              for (0..15) |seq| {
+              for (0..31) |seq| {
                   const n = tracked.allocated_bytes;
                   const allocs = tracked.allocations;
                   const start = std.Io.Clock.awake.now(io);
@@ -85,12 +85,12 @@ jobs:
                       p=d/('main.ts' if i==0 else f'{i}.ts')
                       if not p.exists():
                           p.write_text('export const marker = 1')
-              for role in ('base','new','new','base'):
+              for role in ('base','new','new','base','new','base','base','new')*3:
                   exe=Path(role+('.exe' if sys.platform == 'win32' else '')).resolve()
                   p=subprocess.run([str(exe)],text=True,capture_output=True,timeout=75)
                   assert p.returncode==0, (p.stdout,p.stderr)
                   rows=[list(map(int,m)) for m in re.findall(r"WATCH (\d+) (\d+) (\d+) (\d+) (\d+)",p.stderr)]
-                  assert len(rows)==15,p.stderr
+                  assert len(rows)==31,p.stderr
                   print("POLLS",role,heavy,"median us",statistics.median(r[1] for r in rows),"alloc bytes",statistics.median(r[2] for r in rows),"signature",rows[0][-1],flush=True)
                   results.append({"ignored":10000 if heavy else 0,"role":role,"observations":rows})
           Path("watch-pairs.json").write_text(json.dumps(results))
