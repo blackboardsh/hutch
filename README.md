@@ -473,10 +473,15 @@ Future externally distributed builds can set `release.updateAuthority` to
 
 For a Spark desktop app, set `build.spark.managedUpdateControls: true` in
 `electrobun.config.ts` to enable the template’s check, download, and restart
-controls. Hutch writes `managedUpdateControls: true` to `Resources/build.json`
-only for Canary and Stable builds with `release.managed.appId` and direct
-update authority (the default). Verified custom domains work too. Set the
-option to `false` or omit it to leave the controls off. Development builds,
+controls. For Canary and Stable builds with `release.managed.appId` and
+direct update authority (the default), Hutch writes the opt-in flag, managed
+app ID and API URL to `Resources/build.json`. Spark compares these values with
+the installed app’s `version.json` before showing the controls. Verified
+custom domains work too. If the extra fields would reach the launcher's
+10 KiB metadata limit, Hutch warns and omits the controls to preserve launch
+and existing helper ownership.
+
+Set the option to `false` or omit it to leave the controls off. Development builds,
 self-hosted releases, external or disabled updates, and Flatpak packages omit
 the flag. Spark sidecars do not accept this desktop option.
 

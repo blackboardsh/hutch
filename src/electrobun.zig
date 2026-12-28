@@ -4142,7 +4142,9 @@ fn annotateFlatpakPayloadMetadata(ctx: *const Context, payload_path: []const u8)
         if (file.clear_base_url) {
             try parsed.object.put(ctx.allocator, "baseUrl", .{ .string = "" });
         }
-        _ = parsed.object.swapRemove("managedUpdateControls");
+        if (parsed.object.swapRemove("managedUpdateControls") and !file.clear_base_url) {
+            _ = parsed.object.swapRemove("managed");
+        }
         try parsed.object.put(ctx.allocator, "packaging", .{ .string = "flatpak" });
         try parsed.object.put(ctx.allocator, "selfExtraction", .{ .bool = false });
         try parsed.object.put(ctx.allocator, "electrobunUpdater", .{ .string = "unsupported" });
@@ -11577,14 +11579,16 @@ test "bundled CEF layouts match the native wrapper contract" {
     }
 }
 
-fn sparkManagedUpdateControls(ctx: *const Context, config: CommandContext, main_process: MainProcess) !bool {
-    if (main_process != .spark or config.build_env == .dev) return false;
-    const build = getObjectField(config.root, "build") orelse return false;
-    const spark = getObjectFieldFromObject(build, "spark") orelse return false;
-    if (!getBoolFieldFromObject(spark, "managedUpdateControls") or releaseManagedConfig(config.root) == null) return false;
+fn sparkManagedUpdateIdentity(ctx: *const Context, config: CommandContext, main_process: MainProcess) !?std.json.Value {
+    if (main_process != .spark or config.build_env == .dev) return null;
+    const build = getObjectField(config.root, "build") orelse return null;
+    const spark = getObjectFieldFromObject(build, "spark") orelse return null;
+    if (!getBoolFieldFromObject(spark, "managedUpdateControls")) return null;
+    const managed = releaseManagedConfig(config.root) orelse return null;
     // Use the installed app's URL rules, including verified custom domains.
     // External and disabled update authorities have no direct update URL.
-    return (try releaseBaseUrl(ctx, config.root)).len != 0;
+    if ((try releaseBaseUrl(ctx, config.root)).len == 0) return null;
+    return try managedPublicMetadata(ctx, managed);
 }
 
 test "Spark managed update controls require explicit opt-in and direct managed release metadata" {
@@ -11593,6 +11597,8 @@ test "Spark managed update controls require explicit opt-in and direct managed r
     const allocator = arena.allocator();
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
     const ctx = Context{
         .init = undefined,
         .io = std.testing.io,
@@ -11601,7 +11607,7 @@ test "Spark managed update controls require explicit opt-in and direct managed r
         .self_exe_path = "",
         .cottontail_home = "",
         .cottontail_binary = "",
-        .project_root = "",
+        .project_root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator),
     };
     const Case = struct {
         channel: BuildEnvironment = .stable,
@@ -11613,6 +11619,7 @@ test "Spark managed update controls require explicit opt-in and direct managed r
     for ([_]Case{
         .{ .channel = .canary, .enabled = true },
         .{ .release = "{\"managed\":{\"appId\":\"app_test\"},\"updateAuthority\":\"direct\",\"baseUrl\":\"https://updates.example.test\"}", .enabled = true },
+        .{ .release = "{\"managed\":{\"appId\":\"app_test\",\"apiUrl\":\"https://API.Example.test:443/\"}}", .enabled = true },
         .{ .channel = .dev },
         .{ .process = "bun" },
         .{ .process = "hop" },
@@ -11625,16 +11632,34 @@ test "Spark managed update controls require explicit opt-in and direct managed r
         .{ .release = "{\"managed\":{\"appId\":\"app_test\"},\"updateAuthority\":\"none\"}" },
     }) |case| {
         const raw = try std.fmt.allocPrint(allocator,
-            \\{{"build":{{"mainProcess":"{s}","spark":{s}}},"release":{s}}}
+            \\{{"app":{{"name":"Example","identifier":"com.example.app","version":"1.2.3"}},"build":{{"mainProcess":"{s}","spark":{s}}},"release":{s}}}
         , .{ case.process, case.spark, case.release });
         const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, raw, .{});
-        const json = try bundledRuntimeMetadataJson(&ctx, .{ .raw_json = raw, .root = root, .build_env = case.channel }, .{ .electrobun_version = "2.0.0", .bun_runtime_version = "1.3.0" });
+        const config = CommandContext{ .raw_json = raw, .root = root, .build_env = case.channel };
+        const json = try bundledRuntimeMetadataJson(&ctx, config, .{ .electrobun_version = "2.0.0", .bun_runtime_version = "1.3.0" });
         const metadata = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
         const controls = metadata.object.get("managedUpdateControls");
         if (case.enabled) {
             try std.testing.expect(controls != null and controls.? == .bool and controls.?.bool);
+            // Spark checks the build identity against Core's installed version
+            // before exposing controls. A boolean alone never enables the menu.
+            const bundle = try appBundlePaths(&ctx, config);
+            try std.Io.Dir.cwd().createDirPath(ctx.io, bundle.resources_dir);
+            try writeVersionMetadata(&ctx, config, bundle, "buildhash");
+            const path = try std.fs.path.join(allocator, &.{ bundle.resources_dir, "version.json" });
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(ctx.io, path, allocator, .limited(64 * 1024));
+            const version = try std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{});
+            const managed = getObjectField(metadata, "managed") orelse return error.MissingSparkUpdateIdentity;
+            const installed = getObjectField(version, "managed").?;
+            try std.testing.expectEqual(@as(usize, 2), managed.count());
+            for ([_][]const u8{ "appId", "apiUrl" }) |key| {
+                try std.testing.expectEqualStrings(getStringFieldFromObject(installed, key).?, getStringFieldFromObject(managed, key).?);
+            }
+            try std.testing.expectEqualStrings(getStringField(version, "channel").?, getStringField(metadata, "buildEnvironment").?);
+            try std.testing.expectEqualStrings("direct", getStringField(metadata, "updateAuthority").?);
         } else {
             try std.testing.expect(controls == null);
+            try std.testing.expect(metadata.object.get("managed") == null);
         }
     }
 }
@@ -11685,7 +11710,8 @@ fn bundledRuntimeMetadataJson(
     try metadata.put(ctx.allocator, "availableRenderers", .{ .array = available_renderers });
     try metadata.put(ctx.allocator, "buildEnvironment", .{ .string = buildEnvironmentName(config.build_env) });
     try metadata.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
-    if (try sparkManagedUpdateControls(ctx, config, main_process)) {
+    if (try sparkManagedUpdateIdentity(ctx, config, main_process)) |identity| {
+        try metadata.put(ctx.allocator, "managed", identity);
         try metadata.put(ctx.allocator, "managedUpdateControls", .{ .bool = true });
     }
     if (getObjectField(config.root, "insights")) |settings| {
@@ -11716,19 +11742,25 @@ fn bundledRuntimeMetadataJson(
         }
     }
 
-    // Keep legacy kits and apps without helpers on the original launch path.
-    // The protocol needs both the launcher and the supervisor from this kit.
+    // The launcher cannot read build.json at or above 10 KiB. Keep existing
+    // helper ownership ahead of optional menu metadata on oversized builds.
+    const limit = 10 * 1024;
     if (config.helpers.len != 0 and provenance.supports_sidecar_owner) {
         try metadata.put(ctx.allocator, "sidecarOwnerVersion", .{ .integer = 1 });
-        const paired = try std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = metadata }, .{});
-        // Never make a previously readable build.json exceed the launcher's
-        // limit and silently change the executable selected at startup.
-        if (paired.len <= 10 * 1024) return paired;
-        ctx.allocator.free(paired);
-        _ = metadata.swapRemove("sidecarOwnerVersion");
-        ctx.writeStderr("hutch electrobun: build.json exceeds the paired launcher metadata limit, keeping legacy sidecar ownership\n", .{});
     }
-    return std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = metadata }, .{});
+    var bytes = try std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = metadata }, .{});
+    if (bytes.len >= limit and metadata.swapRemove("managedUpdateControls")) {
+        ctx.allocator.free(bytes);
+        _ = metadata.swapRemove("managed");
+        ctx.writeStderr("hutch electrobun: build.json reached the launcher metadata limit, omitting managed Spark update controls\n", .{});
+        bytes = try std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = metadata }, .{});
+    }
+    if (bytes.len >= limit and metadata.swapRemove("sidecarOwnerVersion")) {
+        ctx.allocator.free(bytes);
+        ctx.writeStderr("hutch electrobun: build.json reached the launcher metadata limit, keeping legacy sidecar ownership\n", .{});
+        bytes = try std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = metadata }, .{});
+    }
+    return bytes;
 }
 
 fn writeBundledRuntimeMetadata(
@@ -11872,6 +11904,25 @@ test "bundled runtime metadata pairs only helper apps built with a supporting la
     const legacy = try std.json.parseFromSliceLeaky(std.json.Value, a, try bundledRuntimeMetadataJson(&ctx, config, kit), .{});
     try t.expect(legacy.object.get("sidecarOwnerVersion") == null);
     try t.expectEqualStrings("spark", legacy.object.get("mainProcess").?.string);
+
+    // A newly added menu identity cannot make a previously readable
+    // launcher configuration lose its main process or helper ownership.
+    const controlled =
+        \\{"build":{"mainProcess":"spark","spark":{"managedUpdateControls":true},"sidecars":{"converter":{"binary":"convert.exe"}}},"release":{"managed":{"appId":"app_test"}},"runtime":{"padding":""}}
+    ;
+    config = .{ .raw_json = controlled, .root = try std.json.parseFromSliceLeaky(std.json.Value, a, controlled, .{}), .build_env = .canary, .helpers = helpers };
+    const base = try bundledRuntimeMetadataJson(&ctx, config, kit);
+    const padding = config.root.object.getPtr("runtime").?.object.getPtr("padding").?;
+    for ([_]usize{ 10239, 10240, 10241 }) |size| {
+        padding.* = .{ .string = payload[0 .. size - base.len] };
+        const bytes = try bundledRuntimeMetadataJson(&ctx, config, kit);
+        try t.expect(bytes.len < 10240);
+        const meta = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+        try t.expectEqualStrings("spark", meta.object.get("mainProcess").?.string);
+        try t.expectEqual(@as(i64, 1), meta.object.get("sidecarOwnerVersion").?.integer);
+        try t.expectEqual(size < 10240, meta.object.contains("managedUpdateControls"));
+        try t.expectEqual(size < 10240, meta.object.contains("managed"));
+    }
 }
 
 test "bundled runtime metadata carries resolved provenance and CEF debugging policy inputs" {
@@ -14190,7 +14241,7 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try std.fs.path.join(allocator, &.{ staged_payload, "Resources", "build.json" }),
-        .data = "{\"mainProcess\":\"spark\",\"managedUpdateControls\":true}",
+        .data = "{\"mainProcess\":\"spark\",\"managedUpdateControls\":true,\"managed\":{\"appId\":\"app_test\",\"apiUrl\":\"https://api.electrobun.dev/v1/electrobun\"}}",
     });
 
     const config_json =
@@ -14258,6 +14309,7 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
     );
     const build = try std.json.parseFromSliceLeaky(std.json.Value, allocator, build_bytes, .{});
     try std.testing.expect(build.object.get("managedUpdateControls") == null);
+    try std.testing.expect(build.object.get("managed") == null);
 
     const version_bytes = try std.Io.Dir.cwd().readFileAlloc(
         io,
