@@ -9627,6 +9627,10 @@ fn inheritCurrentEnvironmentFromContext(ctx: *const Context, env_map: *std.proce
 }
 
 fn watchSignature(parent: *const Context, root: std.json.Value) !u64 {
+    return scanWatchRoots(parent, root, null);
+}
+
+fn scanWatchRoots(parent: *const Context, root: std.json.Value, visited_files: ?*usize) !u64 {
     // Roots, walker buffers, full file paths and ignore checks are scratch
     // allocations. Only the signature survives the poll, even on failure.
     var arena = std.heap.ArenaAllocator.init(parent.init.gpa);
@@ -9652,7 +9656,7 @@ fn watchSignature(parent: *const Context, root: std.json.Value) !u64 {
 
         if (std.Io.Dir.cwd().statFile(ctx.io, root_path, .{})) |stat| {
             if (stat.kind == .file) {
-                if (!shouldIgnoreWatchPath(ctx, build, outputs, normalized)) {
+                if (!shouldIgnoreWatchPath(ctx, build, outputs, normalized, .file)) {
                     hasher.update(normalized);
                     hasher.update(std.mem.asBytes(&stat.size));
                     hasher.update(std.mem.asBytes(&stat.mtime));
@@ -9661,16 +9665,28 @@ fn watchSignature(parent: *const Context, root: std.json.Value) !u64 {
             }
         } else |_| {}
 
+        // A helper or explicit watch root can itself be inside an excluded tree.
+        if (shouldIgnoreWatchPath(ctx, build, outputs, normalized, .directory)) continue;
         var dir = try std.Io.Dir.openDirAbsolute(ctx.io, root_path, .{ .iterate = true });
         defer dir.close(ctx.io);
 
-        var walker = try dir.walk(ctx.allocator);
-        defer walker.deinit();
-
+        var walker = try dir.walkSelectively(ctx.allocator);
+        defer {
+            while (walker.stack.items.len > 0) walker.leave(ctx.io);
+            walker.deinit();
+        }
         while (try walker.next(ctx.io)) |entry| {
-            if (entry.kind != .file) continue;
+            if (entry.kind != .file and entry.kind != .directory) continue;
+            if (builtin.is_test and entry.kind == .file) {
+                if (visited_files) |count| count.* += 1;
+            }
             const full_path = try std.fs.path.join(ctx.allocator, &.{ normalized, entry.path });
-            if (shouldIgnoreWatchPath(ctx, build, outputs, full_path)) continue;
+            defer ctx.allocator.free(full_path);
+            if (shouldIgnoreWatchPath(ctx, build, outputs, full_path, entry.kind)) continue;
+            if (entry.kind == .directory) {
+                try walker.enter(ctx.io, entry);
+                continue;
+            }
             const stat = entry.dir.statFile(ctx.io, entry.basename, .{}) catch continue;
             hasher.update(full_path);
             hasher.update(std.mem.asBytes(&stat.size));
@@ -9768,13 +9784,13 @@ fn dirnameOrSelf(path: []const u8) []const u8 {
     return std.fs.path.dirname(path) orelse path;
 }
 
-fn shouldIgnoreWatchPath(ctx: *const Context, build: std.json.ObjectMap, outputs: [2][]const u8, full_path: []const u8) bool {
-    if (std.mem.indexOf(u8, full_path, "/node_modules/") != null) return true;
-    if (std.mem.indexOf(u8, full_path, "\\node_modules\\") != null) return true;
-    if (std.mem.indexOf(u8, full_path, "/.cottontail-tmp/") != null) return true;
-    if (std.mem.indexOf(u8, full_path, "\\.cottontail-tmp\\") != null) return true;
-    if (std.mem.indexOf(u8, full_path, "/.hutch/") != null) return true;
-    if (std.mem.indexOf(u8, full_path, "\\.hutch\\") != null) return true;
+fn shouldIgnoreWatchPath(ctx: *const Context, build: std.json.ObjectMap, outputs: [2][]const u8, full_path: []const u8, kind: std.Io.File.Kind) bool {
+    inline for (.{ "node_modules", ".cottontail-tmp", ".hutch" }) |name| {
+        // A regular file with one of these names is still a source file.
+        if (kind == .directory and std.mem.eql(u8, std.fs.path.basename(full_path), name)) return true;
+        if (std.mem.indexOf(u8, full_path, "/" ++ name ++ "/") != null) return true;
+        if (std.mem.indexOf(u8, full_path, "\\" ++ name ++ "\\") != null) return true;
+    }
 
     for (outputs) |output| {
         if (projectPathContains(output, full_path)) return true;
@@ -9789,7 +9805,7 @@ fn shouldIgnoreWatchPath(ctx: *const Context, build: std.json.ObjectMap, outputs
 
             for (ignore_value.array.items) |item| {
                 if (item != .string) continue;
-                if (watchIgnoreMatches(relative, item.string)) return true;
+                if (watchIgnoreMatches(relative, item.string, kind)) return true;
             }
         }
     }
@@ -9797,8 +9813,9 @@ fn shouldIgnoreWatchPath(ctx: *const Context, build: std.json.ObjectMap, outputs
     return false;
 }
 
-fn watchIgnoreMatches(relative_path: []const u8, pattern: []const u8) bool {
-    if (watchPathsEqual(relative_path, pattern)) return true;
+fn watchIgnoreMatches(relative_path: []const u8, pattern: []const u8, kind: std.Io.File.Kind) bool {
+    // A literal ignores one file. Only a trailing /** covers all descendants.
+    if (kind == .file and watchPathsEqual(relative_path, pattern)) return true;
 
     if (pattern.len >= 3 and
         isWatchPathSeparator(pattern[pattern.len - 3]) and
@@ -9976,6 +9993,81 @@ test "Electrobun watch polls release allocations and detect changes without rebu
     try std.testing.checkAllAllocationFailures(no_resize.allocator(), checkWatchAllocationFailures, .{ &ctx, config });
 }
 
+test "Electrobun watch prunes ignored helper subtrees before enumeration" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const project_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var init: std.process.Init = undefined;
+    init.gpa = std.testing.allocator;
+    const ctx = Context{ .init = init, .io = io, .allocator = allocator, .environ_map = &environment, .self_exe_path = "", .project_root = project_root };
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"bun":{"entrypoint":"src/main.ts"},
+        \\ "sidecars":{"worker":{"root":"helper","mainProcess":"spark"}},
+        \\ "buildFolder":"helper/out","artifactFolder":"helper/releases",
+        \\ "watch":["helper/generated/sub/entry.ts","helper/node_modules/pkg/index.ts"],
+        \\ "watchIgnore":["helper/generated/**","helper\\mixed\\cache\\**","helper/ignored.ts","helper/src"]}}
+    , .{});
+
+    const watched = [_][]const u8{ "src/main.ts", "helper/main.ts", "helper/src/fresh.ts", "helper/generated-old/lib.ts", "helper/deps/.hutch", "helper/.hutch-tools/main.ts" };
+    for (watched) |path| {
+        try tmp.dir.createDirPath(io, std.fs.path.dirname(path).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "source" });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "helper/ignored.ts", .data = "skip" });
+    const excluded = [_][]const u8{
+        "helper/node_modules/pkg", "helper/.hutch/cache",     "helper/.cottontail-tmp/output",  "helper/generated/sub",
+        "helper/out/bin",          "helper/releases/archive", "helper/nested/node_modules/pkg", "helper/mixed/cache",
+    };
+    const per_dir = 16;
+    for (excluded) |subtree| {
+        try tmp.dir.createDirPath(io, subtree);
+        for (0..per_dir) |i| {
+            const path = try std.fmt.allocPrint(allocator, "{s}/{d}.ts", .{ subtree, i });
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "generated" });
+        }
+    }
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, "generated", "helper/linked-dir", .{ .is_directory = true });
+        try tmp.dir.symLink(io, "ignored.ts", "helper/linked-file", .{});
+    }
+
+    // Measure the former recursive traversal on the same roots. Explicit
+    // watches inside two ignored directories would visit those files twice.
+    var roots = try collectWatchRoots(&ctx, config);
+    defer roots.deinit(allocator);
+    var recursive: usize = 0;
+    for (roots.items) |path| {
+        var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(allocator);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind == .file) recursive += 1;
+        }
+    }
+    const visible_files = watched.len + 1; // The literal ignored file is still enumerated.
+    try std.testing.expectEqual(visible_files + (excluded.len + 2) * per_dir, recursive);
+    var visited: usize = 0;
+    var signature = try scanWatchRoots(&ctx, config, &visited);
+    try std.testing.expectEqual(visible_files, visited);
+    for ([_][]const u8{ "helper/generated/sub/0.ts", "helper/.hutch/cache/0.ts", "helper/ignored.ts" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "ignored edit" });
+        try std.testing.expectEqual(signature, try watchSignature(&ctx, config));
+    }
+    for (watched) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "changed source" });
+        const edited = try watchSignature(&ctx, config);
+        try std.testing.expect(edited != signature);
+        signature = edited;
+    }
+}
+
 test "watchIgnore globstar includes its base directory without matching sibling prefixes" {
     const ignored_paths = [_][]const u8{
         "src",
@@ -9985,7 +10077,7 @@ test "watchIgnore globstar includes its base directory without matching sibling 
         "src\\main.ts",
     };
     for (ignored_paths) |path| {
-        try std.testing.expect(watchIgnoreMatches(path, "src/**"));
+        try std.testing.expect(watchIgnoreMatches(path, "src/**", .file));
     }
 
     const watched_paths = [_][]const u8{
@@ -9995,12 +10087,15 @@ test "watchIgnore globstar includes its base directory without matching sibling 
         "source/src/main.ts",
     };
     for (watched_paths) |path| {
-        try std.testing.expect(!watchIgnoreMatches(path, "src/**"));
+        try std.testing.expect(!watchIgnoreMatches(path, "src/**", .file));
     }
 
-    try std.testing.expect(watchIgnoreMatches("assets/generated", "assets/generated/**"));
-    try std.testing.expect(watchIgnoreMatches("assets\\generated\\app.js", "assets/generated/**"));
-    try std.testing.expect(!watchIgnoreMatches("assets/generated-old/app.js", "assets/generated/**"));
+    try std.testing.expect(watchIgnoreMatches("assets/generated", "assets/generated/**", .file));
+    try std.testing.expect(watchIgnoreMatches("assets\\generated", "assets/generated/**", .directory));
+    try std.testing.expect(!watchIgnoreMatches("assets\\generated", "assets/generated", .directory));
+    try std.testing.expect(watchIgnoreMatches("assets\\generated", "assets/generated", .file));
+    try std.testing.expect(watchIgnoreMatches("assets\\generated\\app.js", "assets/generated/**", .file));
+    try std.testing.expect(!watchIgnoreMatches("assets/generated-old/app.js", "assets/generated/**", .file));
 }
 
 fn launcherFileName() []const u8 {
