@@ -399,7 +399,7 @@ fn printHelp(writer: anytype) !void {
         \\  - upload and publish use native Hutch, ELECTROBUN_API_KEY or --api-key, and public app defaults saved during build.
         \\  - prepare reuses an existing valid projection for a floating direct-Hutch project; sync advances it to the active channel.
         \\  - configs, hooks, and bundling default to Bun; HUTCH_RUNTIME=cottontail opts into experimental Cottontail.
-        \\  - init downloads the latest stable Electrobun templates; pass --beta for the latest beta templates.
+        \\  - init follows the active channel (normally stable for hutch, beta for hutch-canary). See init --help.
         \\  - init requires network access; release metadata and template archives are never retained.
         \\  - DASH_RELEASE_OFFLINE prevents all Hutch-managed network access for installed projects.
         \\  - init runs the template's configured install task when present; pass --skip-install to suppress it.

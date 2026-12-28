@@ -2940,6 +2940,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, selected_command, "electrobun")) {
+        if (try @import("electrobun_init_help.zig").printIfRequested(init.io, args[1..])) return;
         if (args.len > 2 and @import("electrobun_managed.zig").isCommand(args[2])) {
             const exit_code = try @import("electrobun_managed.zig").run(init, args[2], args[3..]);
             if (exit_code != 0) std.process.exit(exit_code);

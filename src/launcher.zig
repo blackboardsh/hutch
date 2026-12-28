@@ -13,6 +13,7 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     const command_args = if (args.len > 1) args[1..] else args[0..0];
+    if (try @import("electrobun_init_help.zig").printIfRequested(init.io, command_args)) return;
     const channel = activeChannel(init, allocator) catch |err| {
         return exitWithError(init.io, "invalid active release channel", err);
     };

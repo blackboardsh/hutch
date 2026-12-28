@@ -113,6 +113,33 @@ function resolveCottontail() {
   return result.stdout.trim();
 }
 
+test("hutch electrobun init help works offline without a project, runtime or catalog", async (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), "hutch-init-help-"));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const env = {
+    ...process.env,
+    DASH_RELEASE_OFFLINE: "1",
+    HUTCH_NO_UPDATE_CHECK: "1",
+    HUTCH_HOME: join(workspace, "home"),
+    DASH_HOME: join(workspace, "dash"),
+    HUTCH_ENGINE_BINARY: join(workspace, "missing-engine"),
+    HUTCH_RUNTIME: "invalid",
+  };
+  for (const binary of ["hutch", "hutch-engine"]) {
+    const command = join(hutchRoot, "zig-out", "bin", executableName(binary));
+    for (const args of [["--help"], ["-h"], ["my-app", "--beta", "--help", "--skip-install"]]) {
+      const result = await run(command, ["electrobun", "init", ...args], { cwd: workspace, env });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "");
+      assert.match(result.stdout, /Usage: hutch electrobun init/);
+      assert.match(result.stdout, /--template=<id>/);
+      assert.match(result.stdout, /--channel=stable\|beta/);
+      assert.match(result.stdout, /--skip-install/);
+      assert.deepEqual(readdirSync(workspace), []);
+    }
+  }
+});
+
 test("hutch electrobun init lists and downloads the active remote template channel", async (t) => {
   const hutch = join(hutchRoot, "zig-out", "bin", executableName("hutch"));
   const engine = join(hutchRoot, "zig-out", "bin", executableName("hutch-engine"));
