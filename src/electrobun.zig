@@ -617,6 +617,10 @@ fn resolveMainProcessInspectorForRun(
         return err;
     };
     const main_process = try getMainProcess(root);
+    if (inspector != null and try bunAotEnabled(root)) {
+        ctx.writeStderr("hutch electrobun: Bun AOT builds omit the inspector. Use --no-inspect or disable build.bun.aot to debug the main process.\n", .{});
+        return error.UnsupportedMainProcessInspector;
+    }
     if (inspector != null and !mainProcessSupportsInspector(main_process)) {
         ctx.writeStderr(
             "hutch electrobun: main-process inspection is supported for Bun and Cottontail, not {s}\n",
@@ -787,6 +791,10 @@ fn loadConfig(ctx: *const Context, build_env: BuildEnvironment) !CommandContext 
         );
         return err;
     };
+    _ = bunAotEnabled(parsed) catch |err| {
+        ctx.writeStderr("hutch electrobun: build.bun.aot must be a boolean. Enable it only for a Bun main process without external packages.\n", .{});
+        return err;
+    };
 
     if (main_process == .spark or main_process == .hop) {
         _ = sparkOptimization(parsed, main_process) catch |err| {
@@ -909,6 +917,10 @@ fn prepareProject(ctx: *const Context, config: CommandContext) !void {
     // the devkit and platform artifacts under the lock that commits their
     // reachability snapshot.
     const platform_paths = try getPlatformPathsUnderGraph(ctx, config.root);
+    if (try bunAotEnabled(config.root)) {
+        const kit = platform_paths.devkit orelse return error.ElectrobunDevkitNotResolved;
+        try validateBunAotToolchain(ctx, config.root, kit);
+    }
     var objects: std.ArrayList(managed_store.ManagedObject) = .empty;
     if (platform_paths.devkit) |devkit| {
         const managed = try managed_store.managedElectrobunObjects(
@@ -7172,6 +7184,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     const platform_paths = try getPlatformPaths(ctx, config.root);
     const bundle = try appBundlePaths(ctx, config);
     const main_process = try getMainProcess(config.root);
+    const bun_aot = try bunAotEnabled(config.root);
 
     try createOutputDirWithin(ctx, bundle.build_root, bundle.exec_dir);
     try createOutputDirWithin(ctx, bundle.build_root, bundle.resources_dir);
@@ -7187,7 +7200,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     try launch_associations.write(ctx.allocator, ctx.io, builtin.os.tag, config.root, bundle.resources_dir);
     try copyBundledUninstallManager(ctx, bundle, platform_paths);
     try copyPath(ctx, platform_paths.launcher, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() }));
-    if (main_process == .bun) {
+    if (main_process == .bun and !bun_aot) {
         try copyBundledBun(ctx, config.root, platform_paths, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, bunBinaryFileName() }));
     }
     if (main_process == .cottontail) {
@@ -7272,7 +7285,8 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
 
     try buildViews(ctx, config.root, platform_paths, bundle.app_code_dir);
     try copyStaticAssets(ctx, config.root, bundle.app_code_dir);
-    try installBundleAssets(ctx, config, bundle, true);
+    // Let Bun embed the Windows icon while emitting the native executable.
+    try installBundleAssets(ctx, config, bundle, !bun_aot);
 
     if (config.helpers.len != 0) {
         const supervisor_bytes = try copySidecarSupervisor(ctx, platform_paths.core_lib, bundle.exec_dir);
@@ -7312,6 +7326,9 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     } else {
         try runHook(ctx, config, "postBuild", null);
     }
+    // Compile the final scripts (including hook edits) before signing, hashing
+    // or archiving. The compiler belongs to the app, not Hutch's script host.
+    if (bun_aot) try compileBundledBun(ctx, config, platform_paths, bundle);
 }
 
 fn copyBundledBun(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, executable: []const u8) !void {
@@ -7320,6 +7337,50 @@ fn copyBundledBun(ctx: *const Context, root: std.json.Value, paths: PlatformPath
     const bun = try resolveBundledBunToolchain(ctx, root, paths);
     defer bun.close(ctx.io);
     try copyPath(ctx, bun.resolution.binary, executable);
+}
+
+fn compileBundledBun(ctx: *const Context, config: CommandContext, paths: PlatformPaths, bundle: AppBundlePaths) !void {
+    const bun = try resolveBundledBunToolchain(ctx, config.root, paths);
+    defer bun.close(ctx.io);
+    try compileBunScripts(ctx, config.build_env, bun.resolution.binary, bundle);
+}
+
+fn compileBunScripts(ctx: *const Context, build_env: BuildEnvironment, compiler: []const u8, bundle: AppBundlePaths) !void {
+    const cwd = std.Io.Dir.cwd();
+    const executable = try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, bunBinaryFileName() });
+    const bootstrap = "./main.js";
+    const worker = "./app/bun/index.js";
+    const inputs = [_][]const u8{
+        try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, bootstrap }),
+        try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, worker }),
+    };
+    // Recheck paths after postBuild. Don't overwrite a custom runtime left
+    // by a hook, or remove an input when either pass of compilation fails.
+    for (inputs) |input| try ensureOutputTargetWithin(ctx, ctx.project_root, input);
+    try ensureOutputTargetWithin(ctx, ctx.project_root, executable);
+    if (pathExists(ctx.io, executable)) return error.BunAotOutputConflict;
+
+    // Explicit entry points keep the launcher's dynamically selected Worker
+    // in the executable. Its embedded path is relative to Resources.
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(ctx.allocator);
+    try argv.appendSlice(ctx.allocator, &.{
+        compiler,  "build", "--compile", "--aot",    "--no-env-file", "--root", ".",
+        bootstrap, worker,  "--outfile", executable,
+    });
+    if (build_env == .dev) try argv.append(ctx.allocator, "--development");
+    if (builtin.os.tag == .windows) {
+        const icon = try std.fs.path.join(ctx.allocator, &.{ bundle.resources_dir, "app.ico" });
+        if (pathExists(ctx.io, icon)) try argv.append(ctx.allocator, "--windows-icon=./app.ico");
+    }
+    var environment = try config_runtime.environment(ctx.allocator, ctx.environ_map);
+    defer environment.deinit();
+    ctx.writeStdout("Compiling Bun main process and worker (experimental AOT)\n", .{});
+    if (!try runReleaseCommandSuccess(ctx, argv.items, bundle.resources_dir, &environment) or !pathExists(ctx.io, executable)) {
+        ctx.writeStderr("hutch electrobun: Bun AOT compilation failed. Resolve the compiler diagnostics or disable build.bun.aot.\n", .{});
+        return error.BunAotCompilationFailed;
+    }
+    for (inputs) |input| try cwd.deleteFile(ctx.io, input);
 }
 
 // Run the helper's bundled module directly. Neither the app bootstrap nor
@@ -9534,6 +9595,38 @@ fn validateRemovedBunVersionConfig(root: std.json.Value) !void {
     }
 }
 
+fn bunAotEnabled(root: std.json.Value) !bool {
+    const build = getObjectField(root, "build") orelse return false;
+    const bun = getObjectFieldFromObject(build, "bun") orelse return false;
+    const option = bun.get("aot") orelse return false;
+    if (option != .bool) return error.InvalidBunAot;
+    if (!option.bool) return false;
+    if (try getMainProcess(root) != .bun) return error.BunAotRequiresBun;
+    // Bun's second pass bundles all static imports. Never silently pull an
+    // explicitly externalized dependency back into the standalone executable.
+    if (bun.get("external")) |external| {
+        if (external != .array or external.array.items.len != 0) return error.BunAotExternalPackages;
+    }
+    return true;
+}
+
+fn validateBunAotToolchain(ctx: *const Context, root: std.json.Value, kit: electrobun_devkit.Resolution) !void {
+    if (!ctx.target.isNative()) {
+        ctx.writeStderr("hutch electrobun: build.bun.aot requires the host architecture. Build on {s} or disable AOT.\n", .{ctx.target.archName()});
+        return error.UnsupportedCrossArchitectureBunAot;
+    }
+    if (!kit.supports_bun_aot or kit.runtime.bun != null) {
+        ctx.writeStderr("hutch electrobun: this Electrobun devkit does not support build.bun.aot. Upgrade the devkit or disable AOT.\n", .{});
+        return error.BunAotDevkitRequired;
+    }
+    const version = try configuredToolchainVersion(root, .bun, kit.toolchains.bun);
+    const compiler = try std.SemanticVersion.parse(version);
+    if (compiler.order(.{ .major = 1, .minor = 5, .patch = 0 }) == .lt) {
+        ctx.writeStderr("hutch electrobun: build.bun.aot requires Bun 1.5.0 or newer, got {s}.\n", .{version});
+        return error.BunAotCompilerRequired;
+    }
+}
+
 fn mainProcessName(main_process: MainProcess) []const u8 {
     return switch (main_process) {
         .bun => "bun",
@@ -11679,6 +11772,8 @@ fn bundledRuntimeMetadataJson(
 
     var metadata: std.json.ObjectMap = .empty;
     try metadata.put(ctx.allocator, "mainProcess", .{ .string = mainProcessName(main_process) });
+    const bun_aot = try bunAotEnabled(config.root);
+    if (bun_aot) try metadata.put(ctx.allocator, "bunAotVersion", .{ .integer = 1 });
     try metadata.put(ctx.allocator, "electrobunVersion", .{ .string = provenance.electrobun_version });
     if (main_process == .bun or
         (main_process == .cottontail and provenance.cottontail_runtime_version != null and provenance.cottontail_local_override == null))
@@ -11759,6 +11854,11 @@ fn bundledRuntimeMetadataJson(
         ctx.allocator.free(bytes);
         ctx.writeStderr("hutch electrobun: build.json reached the launcher metadata limit, keeping legacy sidecar ownership\n", .{});
         bytes = try std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = metadata }, .{});
+    }
+    if (bytes.len >= limit and bun_aot) {
+        ctx.allocator.free(bytes);
+        ctx.writeStderr("hutch electrobun: Bun AOT needs build.json below the launcher's 10 KiB limit. Reduce runtime metadata.\n", .{});
+        return error.BunAotMetadataTooLarge;
     }
     return bytes;
 }
@@ -11862,6 +11962,81 @@ test "bundled Cottontail metadata distinguishes explicit local mode from build-t
             try std.testing.expectEqualStrings("0.7.0-canary.6", getStringFieldFromObject(metadata.object.get("runtimeVersions").?.object, "cottontail").?);
         }
     }
+}
+
+test "Bun AOT requires an explicit boolean, a Bun main process and bundled dependencies" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "{}", "{\"build\":{\"bun\":{}}}", "{\"build\":{\"bun\":{\"aot\":false}}}" }) |source| {
+        try t.expect(!try bunAotEnabled(try std.json.parseFromSliceLeaky(std.json.Value, a, source, .{})));
+    }
+    const invalid = [_]struct { json: []const u8, err: anyerror }{
+        .{ .json = "{\"build\":{\"bun\":{\"aot\":\"true\"}}}", .err = error.InvalidBunAot },
+        .{ .json = "{\"build\":{\"bun\":{\"aot\":{}}}}", .err = error.InvalidBunAot },
+        .{ .json = "{\"build\":{\"spark\":{},\"bun\":{\"aot\":true}}}", .err = error.BunAotRequiresBun },
+        .{ .json = "{\"build\":{\"mainProcess\":\"cottontail\",\"bun\":{\"aot\":true}}}", .err = error.BunAotRequiresBun },
+        .{ .json = "{\"build\":{\"bun\":{\"aot\":true,\"external\":[\"private-pkg\"]}}}", .err = error.BunAotExternalPackages },
+    };
+    for (invalid) |case| {
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, case.json, .{});
+        try t.expectError(case.err, bunAotEnabled(root));
+    }
+}
+
+test "Bun AOT preflights the launcher, target, effective compiler and inspector" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var ctx = Context{ .init = undefined, .io = t.io, .allocator = a, .environ_map = &env, .self_exe_path = "", .project_root = "" };
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"build":{"mainProcess":"bun","bun":{"aot":true,"external":[]}}}
+    , .{});
+    try t.expect(try bunAotEnabled(root));
+    var kit = std.mem.zeroes(electrobun_devkit.Resolution);
+    kit.toolchains.bun = "1.5.0";
+    try t.expectError(error.BunAotDevkitRequired, validateBunAotToolchain(&ctx, root, kit));
+    kit.supports_bun_aot = true;
+    try validateBunAotToolchain(&ctx, root, kit);
+    const old = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"build":{"bun":{"aot":true,"version":"1.4.4"}}}
+    , .{});
+    try t.expectError(error.BunAotCompilerRequired, validateBunAotToolchain(&ctx, old, kit));
+    ctx.target = .{ .arch = if (builtin.cpu.arch == .aarch64) .x86_64 else .aarch64 };
+    try t.expectError(error.UnsupportedCrossArchitectureBunAot, validateBunAotToolchain(&ctx, root, kit));
+    try t.expectError(error.UnsupportedMainProcessInspector, resolveMainProcessInspectorForRun(&ctx, root, &.{"--inspect"}));
+    try t.expect(try resolveMainProcessInspectorForRun(&ctx, root, &.{"--no-inspect"}) == null);
+}
+
+test "Bun AOT metadata only changes the command for standalone apps and never silently falls back" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    const ctx = Context{ .init = undefined, .io = t.io, .allocator = a, .environ_map = &env, .self_exe_path = "", .project_root = "" };
+    const kit = BundledRuntimeProvenance{ .electrobun_version = "2.0.9", .bun_runtime_version = "1.5.0", .supports_sidecar_owner = true };
+    const source =
+        \\{"build":{"bun":{"aot":true},"sidecars":{"worker":{"binary":"worker.exe"}}}}
+    ;
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, source, .{});
+    var config = CommandContext{ .root = root, .raw_json = source, .build_env = .dev, .helpers = try resolveSidecars(&ctx, root) };
+    const encoded = try bundledRuntimeMetadataJson(&ctx, config, kit);
+    const metadata = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{});
+    try t.expectEqualStrings("bun", getStringField(metadata, "mainProcess").?);
+    try t.expectEqualStrings("1.5.0", getStringField(metadata.object.get("runtimeVersions").?, "bun").?);
+    try t.expectEqual(@as(i64, 1), metadata.object.get("bunAotVersion").?.integer);
+    try t.expectEqual(@as(i64, 1), metadata.object.get("sidecarOwnerVersion").?.integer);
+    const padding: [10240]u8 = @splat('x');
+    try config.root.object.put(a, "runtime", .{ .string = &padding });
+    try t.expectError(error.BunAotMetadataTooLarge, bundledRuntimeMetadataJson(&ctx, config, kit));
+    _ = config.root.object.swapRemove("runtime");
+    _ = config.root.object.getPtr("build").?.object.swapRemove("bun");
+    const normal = try bundledRuntimeMetadataJson(&ctx, config, kit);
+    try t.expect((try std.json.parseFromSliceLeaky(std.json.Value, a, normal, .{})).object.get("bunAotVersion") == null);
 }
 
 test "bundled runtime metadata pairs only helper apps built with a supporting launcher" {
