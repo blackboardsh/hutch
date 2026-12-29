@@ -232,6 +232,19 @@ pub fn build(b: *std.Build) void {
     runtime_command_test_step.dependOn(&run_runtime_command_regression.step);
 
     const test_step = b.step("test", "Run tests");
+    // Exercise the Windows staging algorithm on every host without fetching a toolchain.
+    const rust_install_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/toolchain_store.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .filters = &.{"Windows Rust install"},
+    });
+    const run_rust_install_tests = b.addRunArtifact(rust_install_tests);
+    test_step.dependOn(&run_rust_install_tests.step);
+    b.step("test:rust-install", "Test staging Rust components on Windows").dependOn(&run_rust_install_tests.step);
     const electrobun_config_test_step = b.step("test:electrobun-config", "Test Electrobun build metadata and managed/static update compatibility");
     electrobun_config_test_step.dependOn(&run_electrobun_tests.step);
     const run_windows_signing_tests = b.addRunArtifact(windows_signing_tests);

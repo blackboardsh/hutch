@@ -635,8 +635,8 @@ fn installRustDistribution(
     source: []const u8,
     destination: []const u8,
 ) !void {
-    try std.Io.Dir.cwd().createDirPath(init.io, destination);
     if (builtin.os.tag != .windows) {
+        try std.Io.Dir.cwd().createDirPath(init.io, destination);
         const installer = try std.fs.path.join(allocator, &.{ source, "install.sh" });
         if (!pathExists(init.io, installer)) return error.RustInstallerMissing;
         const prefix = try std.fmt.allocPrint(allocator, "--prefix={s}", .{destination});
@@ -644,20 +644,97 @@ fn installRustDistribution(
         return;
     }
 
-    const source_literal = try powerShellLiteral(allocator, source);
-    const destination_literal = try powerShellLiteral(allocator, destination);
-    const script = try std.fmt.allocPrint(
-        allocator,
-        "$src={s};$dst={s};$components=Get-Content -LiteralPath (Join-Path $src 'components');" ++
-            "foreach($component in $components){{$dir=Join-Path $src $component;" ++
-            "Get-ChildItem -LiteralPath $dir | Where-Object {{$_.Name -ne 'manifest.in'}} | " ++
-            "ForEach-Object {{$target=Join-Path $dst $_.Name;" ++
-            "if($_.PSIsContainer){{New-Item -ItemType Directory -Force -Path $target | Out-Null;" ++
-            "Copy-Item -Path (Join-Path $_.FullName '*') -Destination $target -Recurse -Force}}" ++
-            "else{{Copy-Item -LiteralPath $_.FullName -Destination $target -Force}}}}}}",
-        .{ source_literal, destination_literal },
-    );
-    try runCommand(init, allocator, &.{ "powershell", "-NoProfile", "-Command", script });
+    try stageWindowsRust(init.io, allocator, .cwd(), source, destination);
+}
+
+// Extraction and installation are disposable siblings on the same volume.
+// Move entire subtrees (especially rust-docs) and merge only shared directories.
+// The caller validates rustc and Cargo before publishing the staging directory.
+fn stageWindowsRust(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    parent: std.Io.Dir,
+    source: []const u8,
+    destination: []const u8,
+) !void {
+    const distribution = try parent.openDir(io, source, .{ .follow_symlinks = false });
+    defer distribution.close(io);
+    const no_follow: std.Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
+    if ((try distribution.statFile(io, "components", no_follow)).kind != .file) return error.InvalidRustComponent;
+    const list = try distribution.readFileAlloc(io, "components", allocator, .limited(64 * 1024));
+    defer allocator.free(list);
+
+    // Only names from the components file may select a directory. Check the
+    // whole list before consuming any of the extracted payloads.
+    var components: std.ArrayList([]const u8) = .empty;
+    defer components.deinit(allocator);
+    var lines = std.mem.tokenizeAny(u8, list, "\r\n");
+    while (lines.next()) |name| {
+        if (!std.ascii.isAlphanumeric(name[0]) or name[name.len - 1] == '.') return error.InvalidRustComponent;
+        for (name) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidRustComponent;
+        }
+        for (components.items) |previous| {
+            if (std.ascii.eqlIgnoreCase(name, previous)) return error.InvalidRustComponent;
+        }
+        if ((try distribution.statFile(io, name, no_follow)).kind != .directory) return error.InvalidRustComponent;
+        try components.append(allocator, name);
+    }
+    if (components.items.len == 0) return error.InvalidRustComponent;
+
+    // A failed cleanup of an earlier staging directory must not mix releases.
+    try parent.createDir(io, destination, .default_dir);
+    errdefer parent.deleteTree(io, destination) catch {};
+    const stage = try parent.openDir(io, destination, .{ .follow_symlinks = false });
+    defer stage.close(io);
+    for (components.items) |name| {
+        const component = try distribution.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
+        defer component.close(io);
+        try mergeRustDirectory(io, allocator, component, stage, true);
+    }
+}
+
+fn mergeRustDirectory(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    source: std.Io.Dir,
+    destination: std.Io.Dir,
+    component_root: bool,
+) !void {
+    // Renaming while iterating can skip entries. Keep only the current level's
+    // names, independent of the number of files in a moved subtree.
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var entries: std.ArrayList(std.Io.Dir.Entry) = .empty;
+    var iterator = source.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (component_root and std.ascii.eqlIgnoreCase(entry.name, "manifest.in")) continue;
+        if (entry.kind != .file and entry.kind != .directory) return error.InvalidRustComponentEntry;
+        var saved = entry;
+        saved.name = try arena.dupe(u8, entry.name);
+        try entries.append(arena, saved);
+    }
+    for (entries.items) |entry| {
+        const name = entry.name;
+        const existing = destination.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (existing) |stat| {
+            if (stat.kind != entry.kind) return error.RustComponentConflict;
+            if (entry.kind == .directory) {
+                const src = try source.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
+                defer src.close(io);
+                const dst = try destination.openDir(io, name, .{ .follow_symlinks = false });
+                defer dst.close(io);
+                try mergeRustDirectory(io, allocator, src, dst, false);
+                continue;
+            }
+        }
+        // As with the Rust installer, later components replace earlier files.
+        try renameWithWindowsRetries(io, source, name, destination, name);
+    }
 }
 
 fn extractedRoot(io: std.Io, allocator: std.mem.Allocator, extraction: []const u8) ![]const u8 {
@@ -978,17 +1055,6 @@ fn termExitCode(term: std.process.Child.Term) u8 {
     };
 }
 
-fn powerShellLiteral(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
-    var result: std.ArrayList(u8) = .empty;
-    try result.append(allocator, '\'');
-    for (value) |byte| {
-        try result.append(allocator, byte);
-        if (byte == '\'') try result.append(allocator, '\'');
-    }
-    try result.append(allocator, '\'');
-    return result.toOwnedSlice(allocator);
-}
-
 fn makeExecutable(io: std.Io, path: []const u8) !void {
     var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
     defer file.close(io);
@@ -1210,6 +1276,113 @@ test "temporary toolchain archives keep the archive extension last" {
     const home = try std.Io.Dir.cwd().realPathFileAlloc(io, relative, arena.allocator());
     const path = try temporaryArchivePath(io, arena.allocator(), home, "bun-darwin-aarch64.zip");
     try std.testing.expect(std.mem.endsWith(u8, path, ".zip.tmp"));
+}
+
+test "Windows Rust install moves whole trees and merges shared directories in component order" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files = [_][2][]const u8{
+        .{ "components", "rustc\r\ncargo\r\nrust-std-x86_64-pc-windows-msvc\r\nrust-docs\r\n" },
+        .{ "rustc/manifest.in", "installer metadata" },
+        .{ "rustc/bin/rustc.exe", "compiler" },
+        .{ "rustc/bin/common.dll", "old" },
+        .{ "rustc/share/doc/rustc/index.html", "rustc docs" },
+        .{ "cargo/bin/cargo.exe", "package manager" },
+        .{ "cargo/bin/common.dll", "new" },
+        .{ "cargo/NOTICE", "top-level file" },
+        .{ "rust-std-x86_64-pc-windows-msvc/lib/rustlib/std.rlib", "stdlib" },
+        .{ "rust-docs/share/doc/rust/html/manifest.in", "real content" },
+        .{ "rust-docs/share/doc/rust/html/雪 [1].html", "docs" },
+        .{ "not-listed/bin/unrelated", "ignore" },
+    };
+    try tmp.dir.createDirPath(io, "dist");
+    const dist = try tmp.dir.openDir(io, "dist", .{});
+    defer dist.close(io);
+    for (files) |file| {
+        if (std.fs.path.dirname(file[0])) |path| try dist.createDirPath(io, path);
+        try dist.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    const docs = try dist.statFile(io, "rust-docs/share/doc/rust", .{});
+    try stageWindowsRust(io, allocator, tmp.dir, "dist", "stage");
+    const stage = try tmp.dir.openDir(io, "stage", .{});
+    defer stage.close(io);
+    try std.testing.expectEqual(docs.inode, (try stage.statFile(io, "share/doc/rust", .{})).inode);
+    try std.testing.expectError(error.FileNotFound, dist.statFile(io, "rust-docs/share/doc/rust", .{}));
+    try dist.access(io, "rustc/manifest.in", .{});
+    try dist.access(io, "not-listed/bin/unrelated", .{});
+    for ([_][2][]const u8{
+        .{ "bin/rustc.exe", "compiler" },
+        .{ "bin/cargo.exe", "package manager" },
+        .{ "bin/common.dll", "new" },
+        .{ "NOTICE", "top-level file" },
+        .{ "lib/rustlib/std.rlib", "stdlib" },
+        .{ "share/doc/rustc/index.html", "rustc docs" },
+        .{ "share/doc/rust/html/manifest.in", "real content" },
+        .{ "share/doc/rust/html/雪 [1].html", "docs" },
+    }) |file| {
+        const contents = try stage.readFileAlloc(io, file[0], allocator, .limited(64));
+        defer allocator.free(contents);
+        try std.testing.expectEqualStrings(file[1], contents);
+    }
+    for ([_][]const u8{ "manifest.in", "components", "bin/unrelated" }) |name| {
+        try std.testing.expectError(error.FileNotFound, stage.access(io, name, .{}));
+    }
+}
+
+test "Windows Rust install consumes every entry across directory iteration buffers" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dist/rustc/bin");
+    try tmp.dir.createDirPath(io, "dist/cargo/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist/components", .data = "rustc\ncargo" });
+    const source = try tmp.dir.openDir(io, "dist/cargo/bin", .{});
+    defer source.close(io);
+    var buffer: [80]u8 = undefined;
+    const pattern = "cargo-component-with-a-long-name-{d}.dll";
+    for (0..80) |i| {
+        const name = try std.fmt.bufPrint(&buffer, pattern, .{i});
+        try source.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    try stageWindowsRust(io, std.testing.allocator, tmp.dir, "dist", "stage");
+    const destination = try tmp.dir.openDir(io, "stage/bin", .{});
+    defer destination.close(io);
+    for (0..80) |i| {
+        try destination.access(io, try std.fmt.bufPrint(&buffer, pattern, .{i}), .{});
+    }
+}
+
+test "Windows Rust install rejects invalid components and stale staging without moving input" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dist/rustc/bin");
+    for ([_][]const u8{ "", "\r\n", ".", "..", "rustc/..", "..\\other", "C:other", "rustc.", "rustc\nRUSTC", "components" }) |list| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "dist/components", .data = list });
+        try std.testing.expectError(error.InvalidRustComponent, stageWindowsRust(io, std.testing.allocator, tmp.dir, "dist", "stage"));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist/components", .data = "rustc\nmissing" });
+    try std.testing.expectError(error.FileNotFound, stageWindowsRust(io, std.testing.allocator, tmp.dir, "dist", "stage"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stage", .{}));
+    try tmp.dir.createDirPath(io, "stage/existing");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist/components", .data = "rustc" });
+    try std.testing.expectError(error.PathAlreadyExists, stageWindowsRust(io, std.testing.allocator, tmp.dir, "dist", "stage"));
+    try tmp.dir.access(io, "stage/existing", .{});
+    try tmp.dir.access(io, "dist/rustc/bin", .{});
+}
+
+test "Windows Rust install discards a failed stage when files and directories conflict" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dist/rustc/bin");
+    try tmp.dir.createDirPath(io, "dist/cargo/bin/overlap");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist/components", .data = "rustc\ncargo\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist/rustc/bin/overlap", .data = "file" });
+    try std.testing.expectError(error.RustComponentConflict, stageWindowsRust(io, std.testing.allocator, tmp.dir, "dist", "stage"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stage", .{}));
 }
 
 test "Rust Cargo is selected from the resolved Rust toolchain" {
