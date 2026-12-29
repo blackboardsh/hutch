@@ -240,6 +240,42 @@ globalThis.aliasConditions = { root, feature };
   }
 });
 
+test("Bun package aliases use the same development mode and NODE_ENV override as direct imports", { timeout: 300_000 }, t => {
+  const bun = runtimeFixture("bun");
+  const directory = fixture(t);
+  const packageRoot = join(directory, "node_modules", "mode-target");
+  writeFixtureFile(join(packageRoot, "package.json"), JSON.stringify({
+    name: "mode-target", type: "module", exports: { development: "./dev.js", default: "./release.js" },
+  }));
+  writeFixtureFile(join(packageRoot, "dev.js"), 'export default "development";');
+  writeFixtureFile(join(packageRoot, "release.js"), 'export default "production";');
+  const entrypoint = join(directory, "entry.ts");
+  writeFixtureFile(entrypoint, `
+import direct from "mode-target";
+import aliased from "mode-alias";
+globalThis.result = [process.env.NODE_ENV, direct, aliased];
+`);
+  const spec = join(directory, "build.json");
+  const outfile = join(directory, "bundle.js");
+  for (const [platform, development, override] of [
+    ["node", true], ["browser", false],
+    ["browser", true, "production"], ["node", false, "development"],
+  ]) {
+    const expected = override ?? (development ? "development" : "production");
+    writeFixtureFile(spec, JSON.stringify({
+      entryPoints: [entrypoint], platform, outfile, format: "iife", development,
+      alias: { "mode-alias": "mode-target" },
+      define: override && { "process.env.NODE_ENV": JSON.stringify(override) },
+    }));
+    expectSuccess(run(bun, [join(helperRoot, "build_helper.js"), spec], directory, {
+      NODE_ENV: development ? "production" : "development",
+    }));
+    const sandbox = {};
+    runInNewContext(readFileSync(outfile, "utf8"), sandbox);
+    assert.deepEqual([...sandbox.result], [expected, expected, expected]);
+  }
+});
+
 test("Bun browser aliases preserve builtin polyfills and disabled packages", { timeout: 300_000 }, t => {
   const bun = runtimeFixture("bun");
   const directory = fixture(t);
@@ -332,8 +368,8 @@ export default async () => {
   await Bun.write("hook-result.json", JSON.stringify({ bun: process.versions.bun, environment: process.env.ELECTROBUN_BUILD_ENV }));
 };
 `);
-  writeFixtureFile(join(project, "src", "main.ts"), 'import { devkitMarker } from "electrobun/main"; console.log(JSON.stringify({ marker: devkitMarker, bun: !!process.versions.bun }));');
-  writeFixtureFile(join(project, "src", "view.ts"), 'import { viewMarker } from "electrobun/view"; (globalThis as any).viewMarker = viewMarker;');
+  writeFixtureFile(join(project, "src", "main.ts"), 'import { devkitMarker } from "electrobun/main"; console.log(JSON.stringify({ marker: devkitMarker, bun: !!process.versions.bun, mode: process.env.NODE_ENV }));');
+  writeFixtureFile(join(project, "src", "view.ts"), 'import { viewMarker } from "electrobun/view"; Object.assign(globalThis, { viewMarker, mode: process.env.NODE_ENV });');
 
   const environment = { ...process.env };
   for (const name of ["HUTCH_RUNTIME", "DASH_COTTONTAIL", "COTTONTAIL_BINARY", "DASH_USE_LOCAL_COTTONTAIL", "DASH_LOCAL_COTTONTAIL_ROOT", "COTTONTAIL_ROOT", "HUTCH_ELECTROBUN_COTTONTAIL_BINARY", "BUN_OPTIONS", "NODE_OPTIONS", "HUTCH_HELPER_DOTENV"]) delete environment[name];
@@ -397,7 +433,7 @@ export default async () => {
   rmSync(join(project, "bunfig.toml"));
   rmSync(join(project, ".env"));
 
-  const build = command(["build", "--env=dev"]);
+  const build = command(["build", "--env=dev"], { NODE_ENV: "production" });
   expectSuccess(build);
   assert.deepEqual(JSON.parse(readFileSync(join(project, "hook-result.json"), "utf8")), { bun: actualBun.version, environment: "dev" });
   const bundle = join(project, "build", `dev-${host.os}-${host.arch}`);
@@ -406,10 +442,11 @@ export default async () => {
     : join(bundle, "BunHelpers-dev", "Resources");
   const main = run(actualBun.executable, [join(resources, "app", "bun", "index.js")], project);
   expectSuccess(main);
-  assert.deepEqual(JSON.parse(main.stdout), { marker: "V2_DEVKIT_ALIAS", bun: true });
+  assert.deepEqual(JSON.parse(main.stdout), { marker: "V2_DEVKIT_ALIAS", bun: true, mode: "development" });
   const sandbox = {};
   runInNewContext(readFileSync(join(resources, "app", "views", "mainview", "index.js"), "utf8"), sandbox);
   assert.equal(sandbox.viewMarker, "V2_VIEW_ALIAS");
+  assert.equal(sandbox.mode, "development");
   assert.equal(existsSync(join(home, "releases", "cottontail")), false);
 
   {

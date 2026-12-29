@@ -6,12 +6,15 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 // Run in an isolated Bun process: nested Bun.build calls from onResolve can
 // deadlock. Capture the native build resolver's selected file without loading
 // its contents or executing any package code.
-async function probePackageAlias({ specifier, root, target, conditions, tsconfig, kind }) {
+async function probePackageAlias({ specifier, root, target, conditions, tsconfig, kind, development, nodeEnv }) {
   const namespace = "hutch-alias-probe";
   const entry = `${namespace}:${root}/__alias_probe__.js`;
   let resolved;
   const result = await Bun.build({
     root, target, conditions, tsconfig, entrypoints: [entry], format: "esm", write: false,
+    // Bun uses both settings when selecting a package's development export.
+    development,
+    define: nodeEnv === undefined ? undefined : { "process.env.NODE_ENV": nodeEnv },
     plugins: [{
       name: namespace,
       setup(build) {
@@ -162,6 +165,7 @@ try {
             const request = {
               specifier: target, root: workingDirectory, target: runtimeTarget,
               conditions: options.conditions, tsconfig: options.tsconfig, kind,
+              development: options.development, nodeEnv: options.define?.["process.env.NODE_ENV"],
             };
             const key = JSON.stringify(request);
             if (!packageResolutions.has(key)) {

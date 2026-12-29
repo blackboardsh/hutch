@@ -5179,8 +5179,8 @@ fn buildCottontailApp(ctx: *const Context, config: CommandContext) !void {
 
     const main_source = try resolveMainEntrypoint(ctx, config.root, .cottontail);
     const main_output = try std.fs.path.join(ctx.allocator, &.{ app_dir, "main.js" });
-    try buildMainEntrypoint(ctx, config.root, platform_paths, .cottontail, main_source, main_output);
-    try buildViews(ctx, config.root, platform_paths, app_dir);
+    try buildMainEntrypoint(ctx, config, platform_paths, .cottontail, main_source, main_output);
+    try buildViews(ctx, config, platform_paths, app_dir);
     try copyStaticAssets(ctx, config.root, app_dir);
 }
 
@@ -7250,7 +7250,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
             const bun_dir = try std.fs.path.join(ctx.allocator, &.{ bundle.app_code_dir, "bun" });
             try createOutputDirWithin(ctx, bundle.app_code_dir, bun_dir);
             const main_output = try std.fs.path.join(ctx.allocator, &.{ bun_dir, "index.js" });
-            try buildMainEntrypoint(ctx, config.root, platform_paths, .bun, main_source, main_output);
+            try buildMainEntrypoint(ctx, config, platform_paths, .bun, main_source, main_output);
         },
         .spark, .hop => try packageHop(ctx, config.root, platform_paths, bundle),
         .zig => {
@@ -7274,7 +7274,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
             const bun_dir = try std.fs.path.join(ctx.allocator, &.{ bundle.app_code_dir, "bun" });
             try createOutputDirWithin(ctx, bundle.app_code_dir, bun_dir);
             const main_output = try std.fs.path.join(ctx.allocator, &.{ bun_dir, "index.js" });
-            try buildMainEntrypoint(ctx, config.root, platform_paths, .cottontail, main_source, main_output);
+            try buildMainEntrypoint(ctx, config, platform_paths, .cottontail, main_source, main_output);
         },
     }
 
@@ -7283,7 +7283,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
         try installCottontailRuntimeCapabilities(ctx, config, platform_paths, bundle, main_output);
     }
 
-    try buildViews(ctx, config.root, platform_paths, bundle.app_code_dir);
+    try buildViews(ctx, config, platform_paths, bundle.app_code_dir);
     try copyStaticAssets(ctx, config.root, bundle.app_code_dir);
     // Let Bun embed the Windows icon while emitting the native executable.
     try installBundleAssets(ctx, config, bundle, !bun_aot);
@@ -7397,7 +7397,7 @@ fn buildJavaScriptSidecarEntry(
     const dir = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, "entry" });
     try createOutputDirWithin(ctx, bundle.build_root, dir);
     const output = try std.fs.path.join(ctx.allocator, &.{ dir, "index.js" });
-    try buildMainEntrypoint(ctx, config.root, paths, runtime, source, output);
+    try buildMainEntrypoint(ctx, config, paths, runtime, source, output);
     // The v1 guest contract stages exactly one module. Do not publish a
     // broken executable with missing chunks, linked maps or imported files.
     var directory = try std.Io.Dir.openDirAbsolute(ctx.io, dir, .{ .iterate = true });
@@ -8307,13 +8307,13 @@ fn jsonStringLiteral(ctx: *const Context, value: []const u8) ![]const u8 {
 
 fn buildMainEntrypoint(
     ctx: *const Context,
-    root: std.json.Value,
+    config: CommandContext,
     platform_paths: PlatformPaths,
     main_process: MainProcess,
     source_path: []const u8,
     output_path: []const u8,
 ) !void {
-    const build = getObjectField(root, "build") orelse return error.InvalidConfig;
+    const build = getObjectField(config.root, "build") orelse return error.InvalidConfig;
     const options = switch (main_process) {
         .cottontail => getObjectFieldFromObject(build, "cottontail") orelse getObjectFieldFromObject(build, "main") orelse getObjectFieldFromObject(build, "bun"),
         .bun => getObjectFieldFromObject(build, "bun") orelse std.json.ObjectMap.empty,
@@ -8337,11 +8337,11 @@ fn buildMainEntrypoint(
         try addExternalStrings(ctx, &spec, &.{ "bun", "bun:ffi" });
     }
     try addElectrobunImportAliases(ctx, platform_paths, &spec, main_process, getObjectFieldFromObject(build, "carrot") != null);
-    try runJavaScriptBuild(ctx, .{ .object = spec });
+    try runJavaScriptBuild(ctx, &spec, config.build_env);
 }
 
-fn buildViews(ctx: *const Context, root: std.json.Value, platform_paths: PlatformPaths, app_dir: []const u8) !void {
-    const build = getObjectField(root, "build") orelse return;
+fn buildViews(ctx: *const Context, config: CommandContext, platform_paths: PlatformPaths, app_dir: []const u8) !void {
+    const build = getObjectField(config.root, "build") orelse return;
     const views = getObjectFieldFromObject(build, "views") orelse return;
 
     var it = views.iterator();
@@ -8368,7 +8368,7 @@ fn buildViews(ctx: *const Context, root: std.json.Value, platform_paths: Platfor
 
         try appendSharedEsbuildOptions(ctx, &spec, view_value.object, .view);
         try addElectrobunImportAliases(ctx, platform_paths, &spec, null, getObjectFieldFromObject(build, "carrot") != null);
-        try runJavaScriptBuild(ctx, .{ .object = spec });
+        try runJavaScriptBuild(ctx, &spec, config.build_env);
     }
 }
 
@@ -9025,20 +9025,20 @@ fn resolveHelperRuntime(ctx: *const Context) !runtime_resolver.Selected {
     return runtime_resolver.resolveSelected(ctx.init, ctx.allocator, &.{});
 }
 
-fn runJavaScriptBuild(ctx: *const Context, build_spec: std.json.Value) !void {
-    if (build_spec != .object) {
-        return error.InvalidBuildSpec;
-    }
+fn runJavaScriptBuild(ctx: *const Context, spec: *std.json.ObjectMap, build_env: BuildEnvironment) !void {
+    const runtime = try resolveHelperRuntime(ctx);
+    defer runtime.close(ctx.io);
+    // Bun 1.5 defaults to production even with NODE_ENV=development.
+    // Only the Bun helper accepts this option. Keep Cottontail's spec unchanged.
+    if (runtime.kind == .bun) try spec.put(ctx.allocator, "development", .{ .bool = build_env == .dev });
 
     const tmp_dir = try ensureCliTempDir(ctx);
     const helper_path = try std.fs.path.join(ctx.allocator, &.{ tmp_dir, "javascript-build-helper.mjs" });
     const spec_path = try std.fs.path.join(ctx.allocator, &.{ tmp_dir, "javascript-build-spec.json" });
-    const spec_json = try std.json.Stringify.valueAlloc(ctx.allocator, build_spec, .{});
+    const spec_json = try std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = spec.* }, .{});
     try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = helper_path, .data = build_helper_template });
     try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = spec_path, .data = spec_json });
 
-    const runtime = try resolveHelperRuntime(ctx);
-    defer runtime.close(ctx.io);
     const result = try std.process.run(ctx.allocator, ctx.io, .{
         .argv = &[_][]const u8{ runtime.executable, helper_path, spec_path },
         .cwd = .{ .path = ctx.project_root },
