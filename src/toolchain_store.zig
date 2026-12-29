@@ -700,7 +700,7 @@ fn archiveFor(allocator: std.mem.Allocator, kind: Kind, version: []const u8) !Ar
                 if (builtin.os.tag == .windows) "zip" else "tar.gz",
             },
         ),
-        .odin => try odinArchiveName(allocator, version),
+        .odin => try odinArchiveName(allocator, version, builtin.os.tag, builtin.cpu.arch),
         .bun => try bunArchiveName(allocator),
     };
     const url = switch (kind) {
@@ -775,22 +775,23 @@ fn zigHostArch(version: []const u8, os: std.Target.Os.Tag, arch: std.Target.Cpu.
     return if (parsed.order(first_native) == .lt) "x86_64" else "aarch64";
 }
 
-fn odinArchiveName(allocator: std.mem.Allocator, version: []const u8) ![]const u8 {
-    if (builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) return error.OdinWindowsArm64Unsupported;
-    const os = switch (builtin.os.tag) {
+fn odinArchiveName(allocator: std.mem.Allocator, version: []const u8, host_os: std.Target.Os.Tag, host_arch: std.Target.Cpu.Arch) ![]const u8 {
+    if (host_os == .windows and host_arch == .aarch64) return error.OdinWindowsArm64Unsupported;
+    // The holiday release changes only the filename. Keep the exact tag in
+    // both the download URL and the installed toolchain's cache key.
+    const christmas = std.mem.eql(u8, version, "dev-2026-12a");
+    if (christmas and host_os == .macos and host_arch == .x86_64) return error.OdinReleaseWithoutIntelMac;
+    const os = switch (host_os) {
         .macos => "macos",
         .linux => "linux",
         .windows => "windows",
         else => return error.UnsupportedToolchainPlatform,
     };
-    const arch = if (builtin.cpu.arch == .aarch64 and builtin.os.tag != .windows)
-        "arm64"
-    else
-        "amd64";
+    const arch = if (host_arch == .aarch64) "arm64" else "amd64";
     return std.fmt.allocPrint(
         allocator,
-        "odin-{s}-{s}-{s}.{s}",
-        .{ os, arch, version, if (builtin.os.tag == .windows) "zip" else "tar.gz" },
+        "odin-{s}-{s}-{s}{s}.{s}",
+        .{ os, arch, version, if (christmas) "-christmas" else "", if (host_os == .windows) "zip" else "tar.gz" },
     );
 }
 
@@ -1417,6 +1418,28 @@ test "toolchain archive URLs follow upstream release naming" {
     defer std.testing.allocator.free(archive.url);
     defer std.testing.allocator.free(archive.filename);
     try std.testing.expect(std.mem.indexOf(u8, archive.url, "/dev-2026-07a/odin-") != null);
+}
+
+test "Odin release filenames preserve exact tags and platform availability" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tag = "dev-2026-12a";
+    try std.testing.expectEqualStrings("odin-linux-amd64-dev-2026-12a-christmas.tar.gz", try odinArchiveName(a, tag, .linux, .x86_64));
+    try std.testing.expectEqualStrings("odin-linux-arm64-dev-2026-12a-christmas.tar.gz", try odinArchiveName(a, tag, .linux, .aarch64));
+    try std.testing.expectEqualStrings("odin-macos-arm64-dev-2026-12a-christmas.tar.gz", try odinArchiveName(a, tag, .macos, .aarch64));
+    try std.testing.expectEqualStrings("odin-windows-amd64-dev-2026-12a-christmas.zip", try odinArchiveName(a, tag, .windows, .x86_64));
+    try std.testing.expectError(error.OdinWindowsArm64Unsupported, odinArchiveName(a, tag, .windows, .aarch64));
+    try std.testing.expectError(error.OdinReleaseWithoutIntelMac, odinArchiveName(a, tag, .macos, .x86_64));
+    try std.testing.expectEqualStrings("odin-macos-amd64-dev-2026-07a.tar.gz", try odinArchiveName(a, "dev-2026-07a", .macos, .x86_64));
+    try std.testing.expectEqualStrings("odin-linux-amd64-dev-2026-12.tar.gz", try odinArchiveName(a, "dev-2026-12", .linux, .x86_64));
+    if ((builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) or
+        (builtin.os.tag == .macos and builtin.cpu.arch == .x86_64)) return;
+    const archive = try archiveFor(a, .odin, tag);
+    try std.testing.expectEqualStrings(
+        try std.mem.concat(a, u8, &.{ "https://github.com/odin-lang/Odin/releases/download/dev-2026-12a/", archive.filename }),
+        archive.url,
+    );
 }
 
 test "offline toolchain resolution reuses a valid installed toolchain" {
