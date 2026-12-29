@@ -68,6 +68,7 @@ const BuiltAppLaunchCommand = struct {
 const build_lock_environment_variable = "HUTCH_ELECTROBUN_BUILD_LOCK";
 const init_handoff_environment_variable = "HUTCH_ELECTROBUN_INIT_HANDOFF";
 const bundled_uninstall_manager_file_name = "uninstall";
+const launcher_metadata_limit = 10 * 1024;
 
 const ManagedRootLease = struct {
     root: []const u8,
@@ -4289,6 +4290,9 @@ fn writeFlatpakOutput(
     const payload_path = try safeOutputJoin(ctx, output_root, "payload");
     try copyPathWithin(ctx, output_root, staged_payload_path, payload_path);
     try annotateFlatpakPayloadMetadata(ctx, payload_path);
+    if (try bunAotEnabled(config.root)) {
+        try checkBunAotMetadata(ctx, try std.fs.path.join(ctx.allocator, &.{ payload_path, "Resources" }));
+    }
 
     const icon_path = try std.fs.path.join(ctx.allocator, &.{ payload_path, "Resources", "appIcon.png" });
     const has_icon = pathExists(ctx.io, icon_path);
@@ -8299,6 +8303,15 @@ fn runHook(ctx: *const Context, config: CommandContext, hook_name: []const u8, e
     if (termExitCode(term) != 0) {
         return error.HookFailed;
     }
+    // These hooks can change the payload itself. A missing AOT marker makes
+    // the launcher prepend a virtual script name to the user's arguments.
+    if (try bunAotEnabled(config.root) and
+        (std.mem.eql(u8, hook_name, "postBuild") or
+            (std.mem.eql(u8, hook_name, "postWrap") and try expandedMacosBundle(config.root)) or
+            (std.mem.eql(u8, hook_name, "postPackage") and config.build_env == .dev)))
+    {
+        try checkBunAotMetadata(ctx, (try appBundlePaths(ctx, config)).resources_dir);
+    }
 }
 
 fn jsonStringLiteral(ctx: *const Context, value: []const u8) ![]const u8 {
@@ -9625,6 +9638,23 @@ fn validateBunAotToolchain(ctx: *const Context, root: std.json.Value, kit: elect
         ctx.writeStderr("hutch electrobun: build.bun.aot requires Bun 1.5.0 or newer, got {s}.\n", .{version});
         return error.BunAotCompilerRequired;
     }
+}
+
+fn checkBunAotMetadata(ctx: *const Context, resources: []const u8) !void {
+    errdefer ctx.writeStderr("hutch electrobun: keep Resources/build.json below 10 KiB with mainProcess set to bun and bunAotVersion set to 1.\n", .{});
+    const path = try std.fs.path.join(ctx.allocator, &.{ resources, "build.json" });
+    defer ctx.allocator.free(path);
+    try ensureOutputTargetWithin(ctx, ctx.project_root, path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.allocator, .limited(launcher_metadata_limit)) catch |err| switch (err) {
+        error.StreamTooLong => return error.BunAotMetadataTooLarge,
+        else => return err,
+    };
+    defer ctx.allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, ctx.allocator, bytes, .{});
+    defer parsed.deinit();
+    const process = getStringField(parsed.value, "mainProcess") orelse return error.InvalidBunAotMetadata;
+    const marker = parsed.value.object.get("bunAotVersion") orelse return error.InvalidBunAotMetadata;
+    if (!std.mem.eql(u8, process, "bun") or marker != .integer or marker.integer != 1) return error.InvalidBunAotMetadata;
 }
 
 fn mainProcessName(main_process: MainProcess) []const u8 {
@@ -11839,7 +11869,7 @@ fn bundledRuntimeMetadataJson(
 
     // The launcher cannot read build.json at or above 10 KiB. Keep existing
     // helper ownership ahead of optional menu metadata on oversized builds.
-    const limit = 10 * 1024;
+    const limit = launcher_metadata_limit;
     if (config.helpers.len != 0 and provenance.supports_sidecar_owner) {
         try metadata.put(ctx.allocator, "sidecarOwnerVersion", .{ .integer = 1 });
     }
@@ -12037,6 +12067,36 @@ test "Bun AOT metadata only changes the command for standalone apps and never si
     _ = config.root.object.getPtr("build").?.object.swapRemove("bun");
     const normal = try bundledRuntimeMetadataJson(&ctx, config, kit);
     try t.expect((try std.json.parseFromSliceLeaky(std.json.Value, a, normal, .{})).object.get("bunAotVersion") == null);
+}
+
+test "Bun AOT rechecks the actual launcher contract after hook and Flatpak edits" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    const project = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const ctx = Context{ .init = undefined, .io = t.io, .allocator = a, .environ_map = &env, .self_exe_path = "", .project_root = project };
+    const resources = try std.fs.path.join(a, &.{ project, "Resources" });
+    try tmp.dir.createDirPath(t.io, "Resources");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Resources/version.json", .data = "{}" });
+    const path = "Resources/build.json";
+    for ([_][]const u8{
+        "{\"mainProcess\":\"bun\"}",
+        "{\"mainProcess\":\"spark\",\"bunAotVersion\":1}",
+        "{\"mainProcess\":\"bun\",\"bunAotVersion\":\"1\"}",
+    }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bad });
+        try t.expectError(error.InvalidBunAotMetadata, checkBunAotMetadata(&ctx, resources));
+    }
+    const padding: [launcher_metadata_limit - 96]u8 = @splat('x');
+    const json = try std.json.Stringify.valueAlloc(a, .{ .mainProcess = "bun", .bunAotVersion = 1, .runtime = .{ .message = &padding } }, .{});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = json });
+    try checkBunAotMetadata(&ctx, resources);
+    try annotateFlatpakPayloadMetadata(&ctx, project);
+    try t.expectError(error.BunAotMetadataTooLarge, checkBunAotMetadata(&ctx, resources));
 }
 
 test "bundled runtime metadata pairs only helper apps built with a supporting launcher" {

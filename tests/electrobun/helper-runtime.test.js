@@ -352,7 +352,7 @@ export default {
     loaderMode: process.platform === "win32" ? null : statSync(join(process.cwd(), "electrobun-config.loader.mjs")).mode & 0o777,
     nodeOptions: process.env.NODE_OPTIONS, dotenv: process.env.HUTCH_HELPER_DOTENV,
   },
-  scripts: { preBuild: "prebuild.ts" },
+  scripts: { preBuild: "prebuild.ts", postBuild: process.env.HUTCH_BREAK_AOT_METADATA === "yes" ? "rewrite.ts" : undefined },
   build: {
     bun: { entrypoint: "src/main.ts", aot: process.env.HUTCH_TEST_AOT === "yes" },
     views: { mainview: { entrypoint: "src/view.ts" } },
@@ -460,6 +460,11 @@ export default async () => {
 
   manifest.bunAotVersion = 1;
   writeFixtureFile(join(core, "native-devkit.json"), JSON.stringify(manifest));
+  writeFixtureFile(join(project, "rewrite.ts"), 'export default () => Bun.write(' + JSON.stringify(join(resources, "build.json")) + ', "{}")');
+  const brokenMetadata = command(["build", "--env=dev"], { HUTCH_TEST_AOT: "yes", HUTCH_BREAK_AOT_METADATA: "yes" });
+  assert.notEqual(brokenMetadata.status, 0);
+  assert.match(brokenMetadata.stderr, /keep Resources\/build.json.*bunAotVersion/);
+
   const bootstrap = join(core, manifest.layout.runtime.main);
   writeFixtureFile(bootstrap, "export const invalid = ;");
   const failed = compile();
