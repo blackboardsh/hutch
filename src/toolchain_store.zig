@@ -287,10 +287,9 @@ fn installTargetBun(
 ) !void {
     const extraction = try std.mem.concat(allocator, u8, &.{ root, ".extract-tmp" });
     const archive_path = try temporaryArchivePath(init.io, allocator, home, filename);
-    std.Io.Dir.cwd().deleteTree(init.io, extraction) catch {};
+    try prepareExtraction(init.io, .cwd(), extraction);
     defer std.Io.Dir.cwd().deleteTree(init.io, extraction) catch {};
     defer std.Io.Dir.cwd().deleteFile(init.io, archive_path) catch {};
-    try std.Io.Dir.cwd().createDirPath(init.io, extraction);
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = archive_path, .data = archive });
     try extractArchive(init, allocator, archive_path, extraction);
     const extracted_root = try extractedRoot(init.io, allocator, extraction);
@@ -489,12 +488,11 @@ fn install(
     // same disposable archive used by the native zip reader and tar.
     try release_store.fetchToFile(init, allocator, archive.url, max_archive_bytes, archive_path);
     defer std.Io.Dir.cwd().deleteFile(init.io, archive_path) catch {};
-    std.Io.Dir.cwd().deleteTree(init.io, extraction) catch {};
-    std.Io.Dir.cwd().deleteTree(init.io, temporary) catch {};
+    try prepareExtraction(init.io, .cwd(), extraction);
     defer std.Io.Dir.cwd().deleteTree(init.io, extraction) catch {};
+    try std.Io.Dir.cwd().deleteTree(init.io, temporary);
     defer std.Io.Dir.cwd().deleteTree(init.io, temporary) catch {};
 
-    try std.Io.Dir.cwd().createDirPath(init.io, extraction);
     try extractArchive(init, allocator, archive_path, extraction);
 
     const extracted_root = try extractedRoot(init.io, allocator, extraction);
@@ -594,6 +592,13 @@ fn publishInstalledToolchain(
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = version });
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
     try renameWithWindowsRetries(io, std.Io.Dir.cwd(), temporary, std.Io.Dir.cwd(), root);
+}
+
+// Both installers hold the per-toolchain lock. An interrupted install may
+// leave a partial archive tree, which must never be merged into a new one.
+fn prepareExtraction(io: std.Io, parent: std.Io.Dir, name: []const u8) !void {
+    try parent.deleteTree(io, name);
+    try parent.createDir(io, name, .default_dir);
 }
 
 fn extractArchive(
@@ -779,10 +784,14 @@ fn rustCompressionForTar(version: []const u8) RustCompression {
 fn windowsRustCompression(init: std.process.Init, allocator: std.mem.Allocator) !RustCompression {
     const tar = try systemTarBinary(init.environ_map, allocator);
     defer allocator.free(tar);
-    const result = std.process.run(allocator, init.io, .{
+    return probeRustCompression(init.io, allocator, tar);
+}
+
+fn probeRustCompression(io: std.Io, allocator: std.mem.Allocator, tar: []const u8) !RustCompression {
+    const result = try std.process.run(allocator, io, .{
         .argv = &.{ tar, "--version" },
         .create_no_window = true,
-    }) catch return .gz;
+    });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (termExitCode(result.term) != 0) return .gz;
@@ -1336,6 +1345,33 @@ test "Windows Rust install requests the upstream gzip distribution unless tar ha
         try std.testing.expectEqualStrings(expected_url, archive.url);
         try std.testing.expectEqualStrings(std.fs.path.basename(expected_url), archive.filename);
     }
+}
+
+test "Windows Rust install propagates a missing extractor before choosing a download" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    const missing = try std.fs.path.join(arena.allocator(), &.{ root, "missing-tar.exe" });
+    try std.testing.expectError(error.FileNotFound, probeRustCompression(io, arena.allocator(), missing));
+}
+
+test "Windows Rust install restarts with an empty extraction tree after interruption" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try prepareExtraction(io, tmp.dir, "staging");
+    try tmp.dir.createDirPath(io, "staging/rustc/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "staging/rustc/bin/stale.dll", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sibling", .data = "untouched" });
+    try prepareExtraction(io, tmp.dir, "staging");
+    try tmp.dir.access(io, "sibling", .{});
+    const dir = try tmp.dir.openDir(io, "staging", .{ .iterate = true });
+    defer dir.close(io);
+    var iter = dir.iterate();
+    try std.testing.expect(try iter.next(io) == null);
 }
 
 test "Windows Rust install moves whole trees and merges shared directories in component order" {
