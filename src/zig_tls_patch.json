@@ -1,5 +1,5 @@
 {
-  "version": "0.17.0",
+  "version": "0.17.1",
   "policyVersion": 20261021,
   "source": "https://github.com/oven-sh/bun/pull/46300",
   "files": [

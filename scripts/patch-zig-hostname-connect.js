@@ -8,8 +8,8 @@ import path from "node:path";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const hutchRoot = path.resolve(path.dirname(scriptPath), "..");
-const zigVersion = "0.17.0";
-const patchPath = path.join(hutchRoot, "patches", "zig-0.17.0-hostname-connect.patch");
+const zigVersion = "0.17.1";
+const patchPath = path.join(hutchRoot, "patches", `zig-${zigVersion}-hostname-connect.patch`);
 
 export const knownFiles = Object.freeze([
   Object.freeze({
@@ -19,8 +19,8 @@ export const knownFiles = Object.freeze([
   }),
   Object.freeze({
     path: "vendors/zig/lib/std/Io/Threaded.zig",
-    pristineSha256: "1a770001e309f24c8c58a9fdb3c095994c454cbfa9dba9d4f1dede2f134eeac7",
-    patchedSha256: "1c87690c305e6b31808a9d6fab851a7ba8c3ca2cef2c9967a19cceba4acfc919",
+    pristineSha256: "7d783807ef7ebd04c422995c1611094d57f682c5a4ec86cf40731854dae7b4d4",
+    patchedSha256: "e315ca3e962a0c01d54fd26ffa685707ec1764568bf32ded1dd0bae023b9d2c4",
   }),
 ]);
 

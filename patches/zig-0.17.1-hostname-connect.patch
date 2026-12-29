@@ -123,14 +123,14 @@
 +    return false;
 --- a/vendors/zig/lib/std/Io/Threaded.zig
 +++ b/vendors/zig/lib/std/Io/Threaded.zig
-@@ -12410 +12409,0 @@ fn netConnectIpPosix(
+@@ -12515 +12514,0 @@ fn netConnectIpPosix(
 -    if (options.timeout != .none) @panic("TODO implement netConnectIpPosix with timeout");
-@@ -12412 +12410,0 @@ fn netConnectIpPosix(
+@@ -12517 +12515,0 @@ fn netConnectIpPosix(
 -    _ = t;
-@@ -12418 +12416 @@ fn netConnectIpPosix(
+@@ -12523 +12521 @@ fn netConnectIpPosix(
 -    try posixConnect(socket_fd, &storage.any, addr_len);
 +    try posixConnectTimeout(t, socket_fd, &storage.any, addr_len, options.timeout);
-@@ -12422,0 +12421,144 @@ fn netConnectIpPosix(
+@@ -12527,0 +12526,144 @@ fn netConnectIpPosix(
 +fn setSocketNonBlockingPosix(socket_fd: posix.socket_t, enabled: bool) !void {
 +    var flags: usize = flags: {
 +        const syscall: Syscall = try .start();

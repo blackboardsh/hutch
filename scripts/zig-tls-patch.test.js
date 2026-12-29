@@ -23,6 +23,11 @@ async function fixture(t, pristine = true) {
   return destination;
 }
 
+test("the TLS policy targets the Zig release vendored by setup", async () => {
+  const setup = await readFile(path.join(root, "scripts/setup.sh"), "utf8");
+  assert.equal(tlsPatch.version, setup.match(/^ZIG_VERSION="([^"]+)"/m)[1]);
+});
+
 test("TLS patch authenticates pristine sources and is idempotent", async t => {
   const destination = await fixture(t);
   await assert.rejects(patchZigTls(destination, { checkOnly: true }), /patch missing/);

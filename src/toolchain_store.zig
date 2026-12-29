@@ -337,9 +337,9 @@ fn systemResolution(
     kind: Kind,
     version: []const u8,
 ) !?Resolution {
-    // The current compiler must carry our native TLS revocation policy. Use a
+    // Covered Zig versions must carry our native TLS revocation policy. Use a
     // private managed install rather than changing an unrelated PATH compiler.
-    if (kind == .zig and std.mem.eql(u8, version, zig_tls_patch.version)) return null;
+    if (kind == .zig and zig_tls_patch.appliesTo(version)) return null;
     const executable_matches = try systemExecutableMatchesVersion(
         init.io,
         allocator,
@@ -378,7 +378,7 @@ fn resolveManagedVersionUnderGraph(
         version,
     );
     if (initial_state == .valid) {
-        if (kind == .zig and std.mem.eql(u8, version, zig_tls_patch.version)) {
+        if (kind == .zig and zig_tls_patch.appliesTo(version)) {
             const lock_path = try std.mem.concat(allocator, u8, &.{ root, ".lock" });
             const lock = try release_store.acquirePersistentFileLock(init.io, lock_path);
             defer lock.close(init.io);
@@ -413,7 +413,7 @@ fn resolveAfterInstalledMiss(
 
     const locked_state = try installedToolchainState(init.io, allocator, root, binary, kind, version);
     if (locked_state == .valid) {
-        if (kind == .zig and std.mem.eql(u8, version, zig_tls_patch.version))
+        if (kind == .zig and zig_tls_patch.appliesTo(version))
             try zig_tls_patch.apply(init.io, allocator, root);
         lock.close(init.io);
         lock_open = false;
@@ -585,7 +585,7 @@ fn publishInstalledToolchain(
     }
 
     const marker = try std.fs.path.join(allocator, &.{ temporary, ".hutch-toolchain" });
-    if (kind == .zig and std.mem.eql(u8, version, zig_tls_patch.version))
+    if (kind == .zig and zig_tls_patch.appliesTo(version))
         try zig_tls_patch.apply(io, allocator, temporary);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = version });
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
@@ -1313,6 +1313,28 @@ test "a mismatched toolchain executable is never published" {
     try std.testing.expect(!pathExists(io, try std.fs.path.join(arena.allocator(), &.{ candidate, ".hutch-toolchain" })));
 }
 
+test "managed Zig refuses unexpected TLS sources for current and previous 0.17 pins" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const relative = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const root = try std.Io.Dir.cwd().realPathFileAlloc(io, relative, a);
+    const candidate = try std.fs.path.join(a, &.{ root, "candidate" });
+    const published = try std.fs.path.join(a, &.{ root, "published" });
+    try tmp.dir.createDirPath(io, "candidate/lib/std/crypto");
+    try tmp.dir.writeFile(io, .{ .sub_path = "candidate/lib/std/crypto/Certificate.zig", .data = "unexpected source" });
+    inline for (.{ "0.17.0", "0.17.1" }) |version| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "candidate/zig", .data = "#!/bin/sh\necho " ++ version ++ "\n" });
+        try std.testing.expectError(error.ZigTlsSourceDrift, publishInstalledToolchain(io, a, published, candidate, .zig, version));
+        try std.testing.expect(!pathExists(io, published));
+        try std.testing.expect(!pathExists(io, try std.fs.path.join(a, &.{ candidate, ".hutch-toolchain" })));
+    }
+}
+
 test "a Rust toolchain with mismatched Cargo is never published" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
@@ -1634,16 +1656,17 @@ test "zig archive naming flips at 0.14.1" {
     try std.testing.expect(!zigLegacyArchiveNaming("0.14.1"));
     try std.testing.expect(!zigLegacyArchiveNaming("0.16.0"));
     try std.testing.expect(!zigLegacyArchiveNaming("0.17.0"));
+    try std.testing.expect(!zigLegacyArchiveNaming("0.17.1"));
 
     const legacy = try zigArchiveName(std.testing.allocator, "0.13.0");
     defer std.testing.allocator.free(legacy);
-    const modern = try zigArchiveName(std.testing.allocator, "0.17.0");
+    const modern = try zigArchiveName(std.testing.allocator, "0.17.1");
     defer std.testing.allocator.free(modern);
     const legacy_arch = zigHostArch("0.13.0", builtin.os.tag, builtin.cpu.arch);
-    const arch = zigHostArch("0.17.0", builtin.os.tag, builtin.cpu.arch);
+    const arch = zigHostArch("0.17.1", builtin.os.tag, builtin.cpu.arch);
     try std.testing.expect(std.mem.startsWith(u8, legacy, "zig-") and
         std.mem.indexOf(u8, legacy, legacy_arch) != null);
-    try std.testing.expect(std.mem.indexOf(u8, modern, "-0.17.0.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, modern, "-0.17.1.") != null);
     // Modern names lead with the arch segment.
     var prefix_buf: [32]u8 = undefined;
     const modern_prefix = try std.fmt.bufPrint(&prefix_buf, "zig-{s}-", .{arch});
@@ -1657,6 +1680,7 @@ test "Zig Windows ARM64 host selection preserves older pins" {
     try std.testing.expectEqualStrings("x86_64", zigHostArch("0.16.0", .windows, .aarch64));
     try std.testing.expectEqualStrings("x86_64", zigHostArch("0.17.0-dev.1", .windows, .aarch64));
     try std.testing.expectEqualStrings("aarch64", zigHostArch("0.17.0", .windows, .aarch64));
+    try std.testing.expectEqualStrings("aarch64", zigHostArch("0.17.1", .windows, .aarch64));
     try std.testing.expectEqualStrings("aarch64", zigHostArch("0.18.0", .windows, .aarch64));
     try std.testing.expectEqualStrings("x86_64", zigHostArch("0.17.0", .windows, .x86_64));
     try std.testing.expectEqualStrings("aarch64", zigHostArch("0.16.0", .linux, .aarch64));

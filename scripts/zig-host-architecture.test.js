@@ -53,7 +53,7 @@ test("Zig bootstrap rejects an unpinned version and a damaged archive", async t 
       assert.match(pins[name], /^[0-9a-f]{64}$/);
     }
   }
-  for (const [name, error] of [["unknown.zip", /No pinned Zig archive/], [Object.keys(pins)[0], /digest mismatch/]]) {
+  for (const [name, error] of [["unknown.zip", /No pinned Zig archive/], [`zig-aarch64-linux-${version}.tar.xz`, /digest mismatch/]]) {
     const file = join(dir, name);
     writeFileSync(file, "damaged");
     const result = spawnSync(process.execPath, [verifier, file], { encoding: "utf8" });

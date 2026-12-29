@@ -13,7 +13,9 @@ import {
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const hutchRoot = path.resolve(scriptsDir, "..");
-const patchName = "zig-0.17.0-hostname-connect.patch";
+const setup = await readFile(path.join(scriptsDir, "setup.sh"), "utf8");
+const zigVersion = setup.match(/^ZIG_VERSION="([^"]+)"/m)[1];
+const patchName = `zig-${zigVersion}-hostname-connect.patch`;
 
 async function makePatchedFixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), "hutch-zig-connect-patch-"));
@@ -21,7 +23,7 @@ async function makePatchedFixture(t) {
 
   await mkdir(path.join(root, "vendors", "zig"), { recursive: true });
   await mkdir(path.join(root, "patches"), { recursive: true });
-  await writeFile(path.join(root, "vendors", "zig", ".zig-version"), "0.17.0\n");
+  await writeFile(path.join(root, "vendors", "zig", ".zig-version"), zigVersion + "\n");
   await copyFile(path.join(hutchRoot, "patches", patchName), path.join(root, "patches", patchName));
   for (const file of knownFiles) {
     const destination = path.join(root, file.path);
@@ -69,6 +71,12 @@ test("Zig HostName.connect patch is deterministic and idempotent", async (t) => 
   assert.equal(verified.changed, false);
 });
 
+test("Zig HostName.connect patch rejects a stale bootstrap compiler", async (t) => {
+  const root = await makePatchedFixture(t);
+  await writeFile(path.join(root, "vendors", "zig", ".zig-version"), "0.17.0\n");
+  await assert.rejects(ensureZigHostNameConnectPatch({ root }), /expected vendored Zig/);
+});
+
 test("Zig HostName.connect patch refuses source drift", async (t) => {
   const root = await makePatchedFixture(t);
   const target = path.join(root, knownFiles[0].path);
@@ -95,7 +103,6 @@ test("Zig HostName.connect patch canonicalizes Git for Windows CRLF output", asy
 });
 
 test("setup always verifies the patch after vendoring", async () => {
-  const setup = await readFile(path.join(scriptsDir, "setup.sh"), "utf8");
   assert.match(setup, /vendor_zig\s+node "\$SCRIPT_DIR\/patch-zig-hostname-connect\.js"/);
 });
 
