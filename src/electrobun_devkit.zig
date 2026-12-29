@@ -114,6 +114,8 @@ pub const Resolution = struct {
     target: Target = .{},
     /// Only advertise a paired launcher when this exact kit declares support.
     supports_sidecar_owner: bool = false,
+    /// A Bun toolchain pin alone does not establish launcher support for AOT.
+    supports_bun_aot: bool = false,
     root: []const u8,
     version: []const u8,
     source_manifest_sha256: []const u8,
@@ -311,6 +313,10 @@ pub fn loadFor(
         .target = build_target,
         .supports_sidecar_owner = if (root.get("sidecarOwnerVersion")) |value|
             builtin.os.tag != .windows and value == .integer and value.integer == 1
+        else
+            false,
+        .supports_bun_aot = if (root.get("bunAotVersion")) |value|
+            value == .integer and value.integer == 1
         else
             false,
         .version = manifest_version,
@@ -1315,6 +1321,7 @@ test "Electrobun 2.0.1-beta.18 schema-1 devkit preserves its embedded Bun runtim
     const resolution = try load(io, allocator, root, version);
     try std.testing.expectEqualStrings(version, resolution.version);
     try std.testing.expectEqualStrings("1.3.13", resolution.toolchains.bun);
+    try std.testing.expect(!resolution.supports_bun_aot);
     try std.testing.expect(resolution.toolchains.cottontail == null);
     try std.testing.expect(std.mem.endsWith(u8, resolution.runtime.bun.?, "bin/bun"));
 
@@ -1351,6 +1358,31 @@ test "only the supported POSIX sidecar owner protocol enables launcher ownership
         try tmp.dir.writeFile(t.io, .{ .sub_path = manifest_file_name, .data = bytes });
         const kit = try load(t.io, a, root, version);
         try t.expectEqual(i == 0 and builtin.os.tag != .windows, kit.supports_sidecar_owner);
+    }
+}
+
+test "Bun AOT requires an explicit supported launcher protocol" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const version = "2.0.0";
+    const root = try createTestDevkit(t.io, a, &tmp, version);
+    const source = try std.mem.replaceOwned(u8, a, try testManifestSource(a, version), "1.4.0", "1.5.0");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = manifest_file_name, .data = source });
+    const original = try load(t.io, a, root, version);
+    try t.expectEqualStrings("1.5.0", original.toolchains.bun);
+    try t.expect(!original.supports_bun_aot);
+    for ([_][]const u8{ "1", "0", "2", "-1", "1.5", "\"1\"", "true", "null", "{}", "[]" }) |token| {
+        const bytes = try std.fmt.allocPrint(a, "{{\"bunAotVersion\":{s},{s}", .{ token, source[1..] });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = manifest_file_name, .data = bytes });
+        const kit = try load(t.io, a, root, version);
+        try t.expectEqual(std.mem.eql(u8, token, "1"), kit.supports_bun_aot);
+        try t.expect(!kit.supports_sidecar_owner);
+        try t.expectEqualStrings(original.toolchains.cottontail.?, kit.toolchains.cottontail.?);
+        try t.expectEqualStrings(original.sdks.javascript.main, kit.sdks.javascript.main);
     }
 }
 
