@@ -2113,28 +2113,92 @@ pub fn writeAtomicFileLocked(
     try atomic_file.replace(io);
 }
 
+fn downloadClient(init: std.process.Init, allocator: std.mem.Allocator) std.http.Client {
+    var client: std.http.Client = .{ .allocator = allocator, .io = init.io };
+    client.initDefaultProxies(allocator, init.environ_map) catch {};
+    return client;
+}
+
+fn fetchInto(client: anytype, url: []const u8, writer: *std.Io.Writer) !void {
+    const result = try client.fetch(.{
+        .location = .{ .url = url },
+        .response_writer = writer,
+        .keep_alive = builtin.os.tag != .windows,
+    });
+    const status: u16 = @backingInt(result.status);
+    if (status < 200 or status >= 300) return error.ReleaseDownloadFailed;
+}
+
 pub fn fetchBytes(
     init: std.process.Init,
     allocator: std.mem.Allocator,
     url: []const u8,
     max_bytes: usize,
 ) ![]const u8 {
-    var client: std.http.Client = .{ .allocator = allocator, .io = init.io };
+    var client = downloadClient(init, allocator);
     defer client.deinit();
-    client.initDefaultProxies(allocator, init.environ_map) catch {};
-
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    const result = try client.fetch(.{
-        .location = .{ .url = url },
-        .response_writer = &output.writer,
-        .keep_alive = builtin.os.tag != .windows,
-    });
-    const status: u16 = @intFromEnum(result.status);
-    if (status < 200 or status >= 300) return error.ReleaseDownloadFailed;
+    try fetchInto(&client, url, &output.writer);
     if (output.written().len > max_bytes) return error.ReleaseDownloadTooLarge;
     return output.toOwnedSlice();
 }
+
+/// Streams the response to a new file. The caller owns the file only on success.
+pub fn fetchToFile(
+    init: std.process.Init,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    max_bytes: usize,
+    path: []const u8,
+) !void {
+    var client = downloadClient(init, allocator);
+    defer client.deinit();
+    return fetchToFileAt(&client, .cwd(), url, max_bytes, path);
+}
+
+fn fetchToFileAt(client: anytype, dir: std.Io.Dir, url: []const u8, max_bytes: usize, path: []const u8) !void {
+    const io = client.io;
+    const file = try dir.createFile(io, path, .{ .exclusive = true });
+    errdefer dir.deleteFile(io, path) catch {};
+    defer file.close(io);
+
+    var buffer: [64 * 1024]u8 = undefined;
+    var output: DownloadWriter = .{
+        .io = io,
+        .file = file,
+        .remaining = max_bytes,
+        .writer = .{ .buffer = buffer[0..@min(buffer.len, max_bytes +| 1)], .vtable = &.{ .drain = DownloadWriter.drain } },
+    };
+    fetchInto(client, url, &output.writer) catch |err| return output.err orelse err;
+    output.writer.flush() catch |err| return output.err orelse err;
+}
+
+// Count decoded bytes even when the server omits Content-Length. Allow one
+// extra byte in the buffer to distinguish exact-limit EOF from overflow.
+const DownloadWriter = struct {
+    io: std.Io,
+    file: std.Io.File,
+    remaining: usize,
+    writer: std.Io.Writer,
+    err: ?(std.Io.File.Writer.Error || error{ReleaseDownloadTooLarge}) = null,
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *DownloadWriter = @alignCast(@fieldParentPtr("writer", writer));
+        if (writer.end > self.remaining or std.Io.Writer.countSplat(data, splat) > self.remaining - writer.end) {
+            self.err = error.ReleaseDownloadTooLarge;
+            return error.WriteFailed;
+        }
+        const n = self.file.writeStreaming(self.io, writer.buffered(), data, splat) catch |err| {
+            self.err = err;
+            return error.WriteFailed;
+        };
+        self.remaining -= n;
+        const consumed = writer.consume(n);
+        writer.buffer = writer.buffer[0..@min(writer.buffer.len, self.remaining +| 1)];
+        return consumed;
+    }
+};
 
 fn parseChannelManifest(
     allocator: std.mem.Allocator,
@@ -2507,6 +2571,56 @@ fn environmentFlagEnabled(environment: *const std.process.Environ.Map, name: []c
 
 fn unixSeconds(io: std.Io) i64 {
     return @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+}
+
+test "Windows Rust install streams bounded downloads and discards only owned partial files" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const chunk_len = 8193;
+    const Client = struct {
+        io: std.Io = std.testing.io,
+        chunks: usize = 11,
+        sent: usize = 0,
+        status: std.http.Status = .ok,
+        interrupt: bool = false,
+
+        fn fetch(self: *@This(), options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
+            while (self.sent < self.chunks) : (self.sent += 1) {
+                const chunk: [chunk_len]u8 = @splat(@intCast(self.sent));
+                try options.response_writer.?.writeAll(&chunk);
+            }
+            if (self.interrupt) return error.ConnectionResetByPeer;
+            return .{ .status = self.status };
+        }
+    };
+
+    var client: Client = .{};
+    const limit = chunk_len * client.chunks;
+    const url = "https://example.invalid/rust.tar.gz";
+    try fetchToFileAt(&client, tmp.dir, url, limit, "archive");
+    client = .{};
+    try std.testing.expectError(error.PathAlreadyExists, fetchToFileAt(&client, tmp.dir, url, limit, "archive"));
+    try std.testing.expectEqual(0, client.sent);
+    const bytes = try tmp.dir.readFileAlloc(io, "archive", std.testing.allocator, .limited(limit + 1));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(limit, bytes.len);
+    for (bytes, 0..) |byte, i| try std.testing.expectEqual(i / chunk_len, byte);
+
+    // A single extra buffered byte fails on flush. Larger transfers must be
+    // stopped while streaming, even after an earlier chunk reached disk.
+    try std.testing.expectError(error.ReleaseDownloadTooLarge, fetchToFileAt(&client, tmp.dir, url, limit - 1, "partial"));
+    client = .{ .chunks = 100 };
+    try std.testing.expectError(error.ReleaseDownloadTooLarge, fetchToFileAt(&client, tmp.dir, url, limit, "partial"));
+    try std.testing.expect(client.sent < client.chunks);
+    client = .{ .status = .not_found };
+    try std.testing.expectError(error.ReleaseDownloadFailed, fetchToFileAt(&client, tmp.dir, url, limit, "partial"));
+    client = .{ .interrupt = true };
+    try std.testing.expectError(error.ConnectionResetByPeer, fetchToFileAt(&client, tmp.dir, url, limit, "partial"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "partial", .{}));
+    client = .{ .chunks = 0 };
+    try fetchToFileAt(&client, tmp.dir, url, 0, "empty");
+    try std.testing.expectEqual(0, (try tmp.dir.statFile(io, "empty", .{})).size);
 }
 
 test "release manifests select and validate the current platform artifact" {

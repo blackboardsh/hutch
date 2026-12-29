@@ -433,13 +433,17 @@ fn resolveAfterInstalledMiss(
         .damaged => std.Io.Dir.cwd().deleteTree(init.io, root) catch {},
     }
 
-    const archive = try archiveFor(allocator, kind, version);
+    const archive = try archiveFor(allocator, kind, version, .{
+        .rust_compression = if (builtin.os.tag == .windows and kind == .rust)
+            try windowsRustCompression(init, allocator)
+        else
+            .xz,
+    });
     std.debug.print(
         "hutch: downloading {s} {s} toolchain for {s}\n",
         .{ kind.name(), version, try platformKey() },
     );
-    const bytes = try release_store.fetchBytes(init, allocator, archive.url, max_archive_bytes);
-    try install(init, allocator, home, root, kind, version, archive.filename, bytes);
+    try install(init, allocator, home, root, kind, version, archive);
 
     const installed_binary = try installedBinaryPath(allocator, root, kind);
     if (!try executableMatchesVersion(init.io, allocator, installed_binary, kind, version)) {
@@ -476,21 +480,21 @@ fn install(
     root: []const u8,
     kind: Kind,
     version: []const u8,
-    archive_filename: []const u8,
-    archive: []const u8,
+    archive: Archive,
 ) !void {
     const extraction = try std.mem.concat(allocator, u8, &.{ root, ".extract-tmp" });
     const temporary = try std.mem.concat(allocator, u8, &.{ root, ".install-tmp" });
-    const archive_path = try temporaryArchivePath(init.io, allocator, home, archive_filename);
+    const archive_path = try temporaryArchivePath(init.io, allocator, home, archive.filename);
+    // The gzip Rust distribution can exceed 400 MiB. Stream directly into the
+    // same disposable archive used by the native zip reader and tar.
+    try release_store.fetchToFile(init, allocator, archive.url, max_archive_bytes, archive_path);
+    defer std.Io.Dir.cwd().deleteFile(init.io, archive_path) catch {};
     std.Io.Dir.cwd().deleteTree(init.io, extraction) catch {};
     std.Io.Dir.cwd().deleteTree(init.io, temporary) catch {};
-    std.Io.Dir.cwd().deleteFile(init.io, archive_path) catch {};
     defer std.Io.Dir.cwd().deleteTree(init.io, extraction) catch {};
     defer std.Io.Dir.cwd().deleteTree(init.io, temporary) catch {};
-    defer std.Io.Dir.cwd().deleteFile(init.io, archive_path) catch {};
 
     try std.Io.Dir.cwd().createDirPath(init.io, extraction);
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = archive_path, .data = archive });
     try extractArchive(init, allocator, archive_path, extraction);
 
     const extracted_root = try extractedRoot(init.io, allocator, extraction);
@@ -759,13 +763,41 @@ fn extractedRoot(io: std.Io, allocator: std.mem.Allocator, extraction: []const u
     return extraction;
 }
 
-fn archiveFor(allocator: std.mem.Allocator, kind: Kind, version: []const u8) !Archive {
+const RustCompression = enum { xz, gz };
+
+// Some Windows builds of bsdtar delegate XZ to a separate process. A Git
+// for Windows xz.exe on PATH can deadlock that pipe before the first file.
+// Keep the smaller distribution where tar advertises its own XZ decoder.
+fn rustCompressionForTar(version: []const u8) RustCompression {
+    var words = std.mem.tokenizeAny(u8, version, " \t\r\n");
+    while (words.next()) |word| {
+        if (std.mem.startsWith(u8, word, "liblzma/") and word.len > "liblzma/".len) return .xz;
+    }
+    return .gz;
+}
+
+fn windowsRustCompression(init: std.process.Init, allocator: std.mem.Allocator) !RustCompression {
+    const tar = try systemTarBinary(init.environ_map, allocator);
+    defer allocator.free(tar);
+    const result = std.process.run(allocator, init.io, .{
+        .argv = &.{ tar, "--version" },
+        .create_no_window = true,
+    }) catch return .gz;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (termExitCode(result.term) != 0) return .gz;
+    return rustCompressionForTar(result.stdout);
+}
+
+fn archiveFor(allocator: std.mem.Allocator, kind: Kind, version: []const u8, options: struct {
+    rust_compression: RustCompression = .xz,
+}) !Archive {
     const filename = switch (kind) {
         .zig => try zigArchiveName(allocator, version),
         .rust => try std.fmt.allocPrint(
             allocator,
-            "rust-{s}-{s}.tar.xz",
-            .{ version, rustHostTriple() },
+            "rust-{s}-{s}.tar.{s}",
+            .{ version, rustHostTriple(), @tagName(options.rust_compression) },
         ),
         .go => try std.fmt.allocPrint(
             allocator,
@@ -1146,7 +1178,7 @@ test "toolchain versions cannot escape their toolchain path" {
 }
 
 test "bun archives resolve from upstream oven-sh releases" {
-    const archive = try archiveFor(std.testing.allocator, .bun, "1.4.0");
+    const archive = try archiveFor(std.testing.allocator, .bun, "1.4.0", .{});
     defer std.testing.allocator.free(archive.url);
     defer std.testing.allocator.free(archive.filename);
     try std.testing.expect(std.mem.startsWith(
@@ -1276,6 +1308,34 @@ test "temporary toolchain archives keep the archive extension last" {
     const home = try std.Io.Dir.cwd().realPathFileAlloc(io, relative, arena.allocator());
     const path = try temporaryArchivePath(io, arena.allocator(), home, "bun-darwin-aarch64.zip");
     try std.testing.expect(std.mem.endsWith(u8, path, ".zip.tmp"));
+}
+
+// Include the streaming download tests in the filtered install suite.
+test {
+    _ = release_store;
+}
+
+test "Windows Rust install requests the upstream gzip distribution unless tar has native XZ" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { version: []const u8, expected: RustCompression }{
+        .{ .version = "bsdtar 3.5.2 - libarchive 3.5.2 zlib/1.2.11\r\n", .expected = .gz },
+        .{ .version = "bsdtar 3.8.11 - libarchive 3.8.11 zlib/1.4 liblzma/5.8.5 bz2lib/1.0.8\r\n", .expected = .xz },
+        .{ .version = "bsdtar - liblzma/ no-liblzma/1", .expected = .gz },
+        .{ .version = "", .expected = .gz },
+    };
+    for (cases) |case| {
+        const format = rustCompressionForTar(case.version);
+        try std.testing.expectEqual(case.expected, format);
+        const archive = try archiveFor(allocator, .rust, "1.101.0", .{ .rust_compression = format });
+        defer allocator.free(archive.url);
+        defer allocator.free(archive.filename);
+        const expected_url = try std.fmt.allocPrint(allocator, "https://static.rust-lang.org/dist/rust-1.101.0-{s}.tar.{s}", .{
+            rustHostTriple(), if (case.expected == .xz) "xz" else "gz",
+        });
+        defer allocator.free(expected_url);
+        try std.testing.expectEqualStrings(expected_url, archive.url);
+        try std.testing.expectEqualStrings(std.fs.path.basename(expected_url), archive.filename);
+    }
 }
 
 test "Windows Rust install moves whole trees and merges shared directories in component order" {
@@ -1584,10 +1644,10 @@ test "dated Odin pins never select an ambiguous system compiler" {
 
 test "toolchain archive URLs follow upstream release naming" {
     if (builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) {
-        try std.testing.expectError(error.OdinWindowsArm64Unsupported, archiveFor(std.testing.allocator, .odin, "dev-2026-07a"));
+        try std.testing.expectError(error.OdinWindowsArm64Unsupported, archiveFor(std.testing.allocator, .odin, "dev-2026-07a", .{}));
         return;
     }
-    const archive = try archiveFor(std.testing.allocator, .odin, "dev-2026-07a");
+    const archive = try archiveFor(std.testing.allocator, .odin, "dev-2026-07a", .{});
     defer std.testing.allocator.free(archive.url);
     defer std.testing.allocator.free(archive.filename);
     try std.testing.expect(std.mem.indexOf(u8, archive.url, "/dev-2026-07a/odin-") != null);
@@ -1608,7 +1668,7 @@ test "Odin release filenames preserve exact tags and platform availability" {
     try std.testing.expectEqualStrings("odin-linux-amd64-dev-2026-12.tar.gz", try odinArchiveName(a, "dev-2026-12", .linux, .x86_64));
     if ((builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) or
         (builtin.os.tag == .macos and builtin.cpu.arch == .x86_64)) return;
-    const archive = try archiveFor(a, .odin, tag);
+    const archive = try archiveFor(a, .odin, tag, .{});
     try std.testing.expectEqualStrings(
         try std.mem.concat(a, u8, &.{ "https://github.com/odin-lang/Odin/releases/download/dev-2026-12a/", archive.filename }),
         archive.url,
