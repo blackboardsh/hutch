@@ -354,7 +354,7 @@ export default {
   },
   scripts: { preBuild: "prebuild.ts" },
   build: {
-    bun: { entrypoint: "src/main.ts" },
+    bun: { entrypoint: "src/main.ts", aot: process.env.HUTCH_TEST_AOT === "yes" },
     views: { mainview: { entrypoint: "src/view.ts" } },
     mac: { icons: null, codesign: false, notarize: false, bundleCEF: false, bundleWGPU: false },
     win: { bundleCEF: false, bundleWGPU: false },
@@ -448,6 +448,37 @@ export default async () => {
   assert.equal(sandbox.viewMarker, "V2_VIEW_ALIAS");
   assert.equal(sandbox.mode, "development");
   assert.equal(existsSync(join(home, "releases", "cottontail")), false);
+
+  // Simulate a launcher upgrade independently of the app's Bun pin. An
+  // unsupported kit must fail before clearing the last usable build.
+  const compile = () => command(["build", "--env=dev"], { HUTCH_TEST_AOT: "yes" });
+  const unsupported = compile();
+  assert.notEqual(unsupported.status, 0);
+  assert.match(unsupported.stderr, /devkit does not support build.bun.aot/i);
+  const entry = join(resources, "app", "bun", "index.js");
+  assert.ok(existsSync(entry));
+
+  manifest.bunAotVersion = 1;
+  writeFixtureFile(join(core, "native-devkit.json"), JSON.stringify(manifest));
+  const bootstrap = join(core, manifest.layout.runtime.main);
+  writeFixtureFile(bootstrap, "export const invalid = ;");
+  const failed = compile();
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /Bun AOT compilation failed/);
+  assert.ok(existsSync(entry));
+  assert.ok(existsSync(join(resources, "main.js")));
+
+  writeFixtureFile(bootstrap, 'import { join } from "node:path"; new Worker(join(import.meta.dir, "app", "bun", "index.js"), { argv: process.argv.slice(2) });');
+  writeFixtureFile(join(project, "src", "main.ts"), 'console.log(JSON.stringify({ app: process.argv.slice(2), standalone: Bun.isStandaloneExecutable, worker: !Bun.isMainThread }));');
+  expectSuccess(compile());
+  assert.equal(JSON.parse(readFileSync(join(resources, "build.json"), "utf8")).bunAotVersion, 1);
+  assert.ok(!existsSync(entry));
+  assert.ok(!existsSync(join(resources, "main.js")));
+  const standalone = join(dirname(resources), process.platform === "darwin" ? "MacOS" : "bin", executableName("bun"));
+  const argv = ["--version", "", "two words", "雪", "--"];
+  const compiled = run(standalone, argv, directory);
+  expectSuccess(compiled);
+  assert.deepEqual(JSON.parse(compiled.stdout), { app: argv, standalone: true, worker: true });
 
   {
     const cottontail = runtimeFixture("cottontail");

@@ -287,8 +287,10 @@ jobs:
           node scripts/installer-smoke.js
           if ($LASTEXITCODE -ne 0) { throw "Hutch installer smoke failed" }
 
-      - name: Verify native Intel Bun download and reuse
-        if: matrix.platform == 'macos-x64' && (github.event_name != 'workflow_dispatch' || inputs.runtime_tests)
+      # Include every host in manual toolchain preflights. Keep the Intel
+      # download regression on every normal build and publication.
+      - name: Verify native Bun download and reuse
+        if: (github.event_name == 'workflow_dispatch' && inputs.runtime_tests) || (github.event_name != 'workflow_dispatch' && matrix.platform == 'macos-x64')
         timeout-minutes: 10
         run: node scripts/bun-toolchain-smoke.js
 
