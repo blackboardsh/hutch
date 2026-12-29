@@ -2120,7 +2120,7 @@ fn createBundleTar(ctx: *const Context, bundle_root: []const u8, tar_path: []con
     try runReleaseCommand(
         ctx,
         argv.items,
-        ctx.project_root,
+        if (builtin.os.tag == .windows) parent else ctx.project_root,
         &env_map,
     );
 }
@@ -2135,6 +2135,14 @@ fn appendBundleTarArgs(
     name: []const u8,
 ) !void {
     try argv.append(allocator, tar_binary);
+    if (os_tag == .windows) {
+        // Some versions of System32 tar.exe replace Unicode in argv with '?'.
+        // Pass the build directory through CreateProcessW's working directory
+        // and address the bundle and its sibling archive by leaf name only.
+        const archive_parent = std.fs.path.dirnameWindows(tar_path) orelse return error.InvalidBundlePath;
+        if (!std.ascii.eqlIgnoreCase(archive_parent, parent)) return error.InvalidBundlePath;
+        return argv.appendSlice(allocator, &.{ "-cf", std.fs.path.basenameWindows(tar_path), "--", name });
+    }
     // COPYFILE_DISABLE prevents AppleDouble sidecars, while --no-xattrs also
     // prevents binary macOS extended attributes from entering PAX records.
     if (os_tag == .macos) try argv.append(allocator, "--no-xattrs");
@@ -2202,22 +2210,70 @@ test "bundle tar uses USTAR on Linux and excludes extended attributes on macOS" 
         &argv,
         .windows,
         "C:\\Windows\\System32\\tar.exe",
-        "C:\\bundle.tar",
-        "C:\\",
+        "D:\\Bun AOT 雪\\build\\bundle.tar",
+        "D:\\Bun AOT 雪\\build",
         "example",
     );
     const windows_expected = [_][]const u8{
         "C:\\Windows\\System32\\tar.exe",
         "-cf",
-        "C:\\bundle.tar",
-        "-C",
-        "C:\\",
+        "bundle.tar",
+        "--",
         "example",
     };
     try std.testing.expectEqual(windows_expected.len, argv.items.len);
     for (windows_expected, argv.items) |expected, actual| {
         try std.testing.expectEqualStrings(expected, actual);
     }
+    // A different archive directory must never silently redirect the output.
+    argv.clearRetainingCapacity();
+    try std.testing.expectError(error.InvalidBundlePath, appendBundleTarArgs(
+        std.testing.allocator,
+        &argv,
+        .windows,
+        "C:\\Windows\\System32\\tar.exe",
+        "D:\\other\\bundle.tar",
+        "D:\\Bun AOT 雪\\build",
+        "example",
+    ));
+}
+
+test "Windows bundle tar packages an app under a Unicode project directory" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try std.testing.environ.createMap(a);
+    defer env.deinit();
+    try tmp.dir.createDirPath(io, "Bun AOT 雪/build/Example-canary/Resources");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Bun AOT 雪/build/Example-canary/Resources/asset.txt",
+        .data = "packaged 雪",
+    });
+    const project = try tmp.dir.realPathFileAlloc(io, "Bun AOT 雪", a);
+    const ctx = Context{
+        .init = undefined,
+        .io = io,
+        .allocator = a,
+        .environ_map = &env,
+        .self_exe_path = "",
+        .project_root = project,
+    };
+    const bundle = try std.fs.path.join(a, &.{ project, "build", "Example-canary" });
+    const output = try std.fs.path.join(a, &.{ project, "build", "Example-canary.tar" });
+    try createBundleTar(&ctx, bundle, output);
+
+    const archive = try std.Io.Dir.cwd().readFileAlloc(io, output, a, .limited(1024 * 1024));
+    var reader: std.Io.Reader = .fixed(archive);
+    try tmp.dir.createDirPath(io, "extracted");
+    var extracted = try tmp.dir.openDir(io, "extracted", .{});
+    defer extracted.close(io);
+    try std.tar.extract(io, extracted, &reader, .{});
+    const data = try extracted.readFileAlloc(io, "Example-canary/Resources/asset.txt", a, .limited(1024));
+    try std.testing.expectEqualStrings("packaged 雪", data);
 }
 
 test "Linux bundle tar preserves long paths without unsupported extension records" {
