@@ -4,7 +4,8 @@
 // local overrides or existing managed cache. A missing platform blocks release.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -70,7 +71,10 @@ try {
   });
   assert.equal(configuredOutput, "paired-runtime-private-ok");
   assert.equal(run(launcher, ["cottontail", "path"], { ...env, DASH_RELEASE_OFFLINE: "1" }), runtimePath);
-  console.log(`Packaged Hutch ${version} resolved and executed Cottontail ${pairedVersion} on ${platform}`);
 } finally {
-  rmSync(fixture, { recursive: true, force: true });
+  // Windows can briefly retain handles on the just-executed binaries.
+  // Retry transient removal errors and fail the job if cleanup still fails.
+  await rm(fixture, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  assert.equal(existsSync(fixture), false, "runtime smoke must remove its temporary store");
 }
+console.log(`Packaged Hutch ${version} resolved and executed Cottontail ${pairedVersion} on ${platform}`);
