@@ -162,7 +162,7 @@ fn ensure(
     const archive = try fetchArtifactBytes(
         init,
         allocator,
-        artifact.url,
+        try archiveDownloadUrl(allocator, init.environ_map.get("ELECTROBUN_RELEASES_MIRROR_URL"), base_url, artifact.url),
         artifact.size,
     );
     try validateArchiveBytes(artifact, archive);
@@ -465,7 +465,7 @@ fn fetchArtifactWithRetry(
                 continue;
             },
         };
-        const status: u16 = @intFromEnum(result.status);
+        const status: u16 = @backingInt(result.status);
         if (status >= 200 and status < 300) return writer.end;
         const retryable = status == 403 or status == 429 or status >= 500;
         if (retryable and attempt < artifact_download_attempts) {
@@ -883,6 +883,31 @@ fn artifactUrlFor(
         "{s}/v{s}/electrobun-{s}-{s}-{s}.tar.gz",
         .{ base_url, version, kind.name(), build_target.releasePlatformName(), build_target.archName() },
     );
+}
+
+// Redirect the bytes only after the trusted index has fixed the expected
+// platform URL, size and digest. Never fetch metadata from the archive mirror.
+fn archiveDownloadUrl(allocator: std.mem.Allocator, mirror: ?[]const u8, origin: []const u8, canonical: []const u8) ![]const u8 {
+    const base = std.mem.trimEnd(u8, mirror orelse return canonical, "/");
+    const uri = std.Uri.parse(base) catch return error.InvalidElectrobunMirror;
+    if (!std.mem.startsWith(u8, base, "https://") or uri.host == null or uri.user != null or uri.password != null or uri.query != null or uri.fragment != null)
+        return error.InvalidElectrobunMirror;
+    if (!std.mem.startsWith(u8, canonical, origin) or canonical.len <= origin.len or canonical[origin.len] != '/')
+        return error.UnexpectedArtifactUrl;
+    return std.mem.concat(allocator, u8, &.{ base, canonical[origin.len..] });
+}
+
+test "archive mirror keeps the trusted release path and rejects ambiguous bases" {
+    const origin = "https://origin.example/releases";
+    const url = origin ++ "/v2.5.0/electrobun-cef-linux-x64.tar.gz";
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings(url, try archiveDownloadUrl(a, null, origin, url));
+    const mirrored = try archiveDownloadUrl(a, "https://mirror.example/cache/", origin, url);
+    defer a.free(mirrored);
+    try std.testing.expectEqualStrings("https://mirror.example/cache/v2.5.0/electrobun-cef-linux-x64.tar.gz", mirrored);
+    for ([_][]const u8{ "http://mirror.example", "https://x@example.org", "https://example.org/?q=1", "https://example.org/#fragment", "" }) |bad|
+        try std.testing.expectError(error.InvalidElectrobunMirror, archiveDownloadUrl(a, bad, origin, url));
+    try std.testing.expectError(error.UnexpectedArtifactUrl, archiveDownloadUrl(a, "https://mirror.example", origin, "https://other.example/a"));
 }
 
 fn releasesBaseUrl(init: std.process.Init, allocator: std.mem.Allocator) ![]const u8 {
