@@ -132,7 +132,8 @@ function toolchainPlatformKey() {
 // Pre-installs the fixture bun into a Hutch home's toolchain store the way a
 // completed upstream download would land there.
 function installManagedBun(home, version, cottontail) {
-  const root = join(home, "toolchains", "bun", version, toolchainPlatformKey());
+  const platform = toolchainPlatformKey();
+  const root = join(home, "toolchains", "bun", version, platform === "linux-x64" ? "linux-x64-baseline" : platform);
   const executable = join(root, executableName("bun"));
   mkdirSync(root, { recursive: true });
   copyFileSync(cottontail, executable);

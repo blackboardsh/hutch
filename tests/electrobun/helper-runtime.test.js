@@ -333,7 +333,8 @@ test("Electrobun CLI defaults to Bun for config, hooks and bundles without resol
   // Seed the app's pinned managed Bun with the real executable so packaging
   // remains offline and cannot hide eager Cottontail resolution behind a download.
   manifest.toolchains.bun.defaultVersion = actualBun.version;
-  const managedBun = join(home, "toolchains", "bun", actualBun.version, host.key);
+  const bunPlatform = host.key === "linux-x64" ? "linux-x64-baseline" : host.key;
+  const managedBun = join(home, "toolchains", "bun", actualBun.version, bunPlatform);
   mkdirSync(managedBun, { recursive: true });
   copyFileSync(actualBun.executable, join(managedBun, executableName("bun")), constants.COPYFILE_FICLONE);
   writeFixtureFile(join(managedBun, ".hutch-toolchain"), actualBun.version);

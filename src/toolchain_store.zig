@@ -843,10 +843,12 @@ fn bunArchiveName(allocator: std.mem.Allocator) ![]const u8 {
     return bunArchiveNameFor(allocator, builtin.os.tag, builtin.cpu.arch);
 }
 
+pub const linux_x64_bun_cache = "linux-x64-baseline";
+
 // A managed Bun can be packaged for a different machine with the same
 // architecture. Never reuse an older Linux cache containing an AVX2 binary.
 fn bunCachePlatform(platform: []const u8) []const u8 {
-    return if (std.mem.eql(u8, platform, "linux-x64")) "linux-x64-baseline" else platform;
+    return if (std.mem.eql(u8, platform, "linux-x64")) linux_x64_bun_cache else platform;
 }
 
 fn bunArchiveNameFor(allocator: std.mem.Allocator, target_os: std.Target.Os.Tag, target_arch: std.Target.Cpu.Arch) ![]const u8 {

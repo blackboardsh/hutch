@@ -172,7 +172,7 @@ test('matching PATH Bun and managed fallback preserve runtime process semantics'
  assert.ok(defaultBunVersion, 'Hutch must declare its default Bun version');
  const platform = {
   'darwin-arm64': 'macos-arm64', 'darwin-x64': 'macos-x64',
-  'linux-arm64': 'linux-arm64', 'linux-x64': 'linux-x64',
+  'linux-arm64': 'linux-arm64', 'linux-x64': 'linux-x64-baseline',
   'win32-arm64': 'windows-arm64', 'win32-x64': 'windows-x64',
  }[`${process.platform}-${process.arch}`];
  assert.ok(platform, 'the fixture needs the managed toolchain platform');

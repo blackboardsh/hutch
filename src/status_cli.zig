@@ -507,7 +507,7 @@ fn collectToolchains(
             std.mem.sort([]const u8, platforms.items, {}, stringLessThan);
 
             for (platforms.items) |platform| {
-                if (!isPlatformKey(platform)) continue;
+                managed_store.validateToolchainPlatform(language, platform) catch continue;
                 const path = try std.fs.path.join(allocator, &.{ version_root, platform });
                 const usage = try measure(io, allocator, path, &report.issues);
                 report.toolchains_usage.add(usage);
@@ -1469,7 +1469,10 @@ test "a fixture store discovers both release layouts and attaches exact selectio
     const toolchain_root = try std.fs.path.join(allocator, &.{
         home, "toolchains", "zig", "0.16.0", "macos-arm64",
     });
-    for ([_][]const u8{ hutch_root, electrobun_root, toolchain_root }) |root| {
+    const bun_root = try std.fs.path.join(allocator, &.{
+        home, "toolchains", "bun", "1.5.0", "linux-x64-baseline",
+    });
+    for ([_][]const u8{ hutch_root, electrobun_root, toolchain_root, bun_root }) |root| {
         try std.Io.Dir.cwd().createDirPath(io, root);
         try std.Io.Dir.cwd().writeFile(io, .{
             .sub_path = try std.fs.path.join(allocator, &.{ root, "payload" }),
@@ -1509,9 +1512,10 @@ test "a fixture store discovers both release layouts and attaches exact selectio
     try std.testing.expectEqual(@as(u64, 10), hutch_install.usage.bytes);
 
     try std.testing.expectEqual(@as(u64, 20), report.releases_usage.bytes);
-    try std.testing.expectEqual(@as(usize, 1), report.toolchains.items.len);
-    try std.testing.expectEqual(@as(u64, 10), report.toolchains_usage.bytes);
-    try std.testing.expectEqual(@as(u64, 30), report.totalBytes());
+    try std.testing.expectEqual(@as(usize, 2), report.toolchains.items.len);
+    try std.testing.expectEqualStrings("toolchains/bun/1.5.0/linux-x64-baseline", report.toolchains.items[0].relative_root);
+    try std.testing.expectEqual(@as(u64, 20), report.toolchains_usage.bytes);
+    try std.testing.expectEqual(@as(u64, 40), report.totalBytes());
 
     try std.testing.expectEqual(@as(usize, 2), report.selections.items.len);
     try std.testing.expectEqualStrings("production", report.selections.items[0].name);

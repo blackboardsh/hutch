@@ -255,7 +255,7 @@ fn managedToolchainObjectAt(
     validateSegment(platform) catch return null;
     const expected = try std.fs.path.join(allocator, &.{ home, "toolchains", kind.name(), version, platform });
     if (!std.mem.eql(u8, expected, root)) return null;
-    try validatePlatform(platform);
+    try validateToolchainPlatform(kind.name(), platform);
 
     const marker = try std.fs.path.join(allocator, &.{ root, ".hutch-toolchain" });
     const marker_value = try readTrimmedFile(io, allocator, marker, 256);
@@ -1122,7 +1122,7 @@ fn appendParsedManagedObject(
     const version = try requiredString(object, "version");
     const platform = try requiredString(object, "platform");
     try validateSegment(version);
-    try validatePlatform(platform);
+    if (!std.mem.eql(u8, kind_name, "toolchain")) try validatePlatform(platform);
     if (std.mem.eql(u8, kind_name, "electrobun")) {
         if (!std.mem.eql(u8, try requiredString(object, "product"), "electrobun")) return error.InvalidProjectRegistration;
         const expected = try std.fmt.allocPrint(allocator, "releases/electrobun/{s}/{s}", .{ version, platform });
@@ -1184,6 +1184,7 @@ fn appendParsedManagedObject(
     if (std.mem.eql(u8, kind_name, "toolchain")) {
         const toolchain_kind = try requiredString(object, "toolchain");
         try validateToolchainKind(toolchain_kind);
+        try validateToolchainPlatform(toolchain_kind, platform);
         const expected = try std.fmt.allocPrint(allocator, "toolchains/{s}/{s}/{s}", .{ toolchain_kind, version, platform });
         if (!std.mem.eql(u8, expected, relative_root)) return error.InvalidProjectRegistration;
         try output.append(allocator, .{
@@ -1495,7 +1496,7 @@ fn collectToolchainCandidates(
             var platform_iterator = platforms.iterate();
             while (try platform_iterator.next(io)) |platform_entry| {
                 if (platform_entry.kind != .directory) continue;
-                validatePlatform(platform_entry.name) catch continue;
+                validateToolchainPlatform(kind_entry.name, platform_entry.name) catch continue;
                 const absolute = try std.fs.path.join(allocator, &.{ version_root, platform_entry.name });
                 const candidate: Candidate = .{
                     .kind = .toolchain,
@@ -1668,7 +1669,7 @@ fn validateManagedRelativeRoot(relative_root: []const u8) !void {
         try validateToolchainKind(parts[1]);
         const parsed = try version_selector.parse(parts[2]);
         if (parsed.kind != .version) return error.InvalidManagedObjectPath;
-        return validatePlatform(parts[3]);
+        return validateToolchainPlatform(parts[1], parts[3]);
     }
     if (count == 4 and
         std.mem.eql(u8, parts[0], "releases") and
@@ -1883,7 +1884,7 @@ fn validateDestructiveHome(
 
 fn validateManagedObject(allocator: std.mem.Allocator, object: ManagedObject) !void {
     try validateSegment(object.version);
-    try validatePlatform(object.platform);
+    if (object.kind != .toolchain) try validatePlatform(object.platform);
     switch (object.kind) {
         .electrobun => {
             try validateSha256(object.core_sha256 orelse return error.InvalidManagedObject);
@@ -1912,6 +1913,7 @@ fn validateManagedObject(allocator: std.mem.Allocator, object: ManagedObject) !v
         .toolchain => {
             const kind = object.toolchain_kind orelse return error.InvalidManagedObject;
             try validateToolchainKind(kind);
+            try validateToolchainPlatform(kind, object.platform);
             const expected = try std.fmt.allocPrint(allocator, "toolchains/{s}/{s}/{s}", .{ kind, object.version, object.platform });
             if (!std.mem.eql(u8, expected, object.relative_root)) return error.InvalidManagedObject;
         },
@@ -1946,6 +1948,13 @@ fn validateRevision(value: []const u8) !void {
     for (value) |byte| {
         if (!std.ascii.isHex(byte) or std.ascii.isUpper(byte)) return error.InvalidRevision;
     }
+}
+
+// The baseline suffix identifies only a managed Bun cache. Ordinary
+// platform keys remain valid for older registered installs and pruning.
+pub fn validateToolchainPlatform(kind: []const u8, platform: []const u8) !void {
+    if (std.mem.eql(u8, kind, "bun") and std.mem.eql(u8, platform, toolchain_store.linux_x64_bun_cache)) return;
+    return validatePlatform(platform);
 }
 
 fn validatePlatform(value: []const u8) !void {
@@ -2393,6 +2402,40 @@ test "resolver outputs become managed objects only inside the hutch home" {
         .version = toolchain_fixture.version,
         .system = true,
     })) == null);
+}
+
+test "baseline Linux Bun round-trips through project registration and prune discovery" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const fixture: ManagedObject = .{
+        .kind = .toolchain,
+        .version = "1.5.0",
+        .toolchain_kind = "bun",
+        .platform = "linux-x64-baseline",
+        .relative_root = "toolchains/bun/1.5.0/linux-x64-baseline",
+    };
+    const root = try createTestCandidate(io, a, home, fixture);
+    const registered = (try managedToolchainObjectAt(io, a, home, .bun, .{
+        .binary = try std.fs.path.join(a, &.{ root, "bun" }),
+        .root = root,
+        .version = fixture.version,
+        .system = false,
+    })).?;
+    try validateManagedObject(a, registered);
+    var parsed: std.ArrayList(ManagedObject) = .empty;
+    try appendParsedManagedObject(a, &parsed, try objectJson(a, registered));
+    try std.testing.expectEqualStrings(fixture.relative_root, parsed.items[0].relative_root);
+    var candidates: std.ArrayList(Candidate) = .empty;
+    try collectToolchainCandidates(io, a, home, &candidates);
+    try std.testing.expect(findCandidate(candidates.items, fixture.relative_root) != null);
+    try validateManagedRelativeRoot("toolchains/bun/1.5.0/linux-x64");
+    try std.testing.expectError(error.InvalidManagedObjectPath, validateManagedRelativeRoot("toolchains/zig/0.17.0/linux-x64-baseline"));
+    try std.testing.expectError(error.InvalidManagedObjectPath, validateManagedRelativeRoot("releases/electrobun/2.5.0/linux-x64-baseline"));
 }
 
 test "prune removes only stale unreachable managed objects" {

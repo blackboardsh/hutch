@@ -315,10 +315,10 @@ fn expectPathExists(io: std.Io, path: []const u8) !void {
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.ExpectedPathMissing;
 }
 
-fn toolchainPlatformKey() []const u8 {
+fn bunCachePlatformKey() []const u8 {
     return switch (builtin.os.tag) {
         .macos => if (builtin.cpu.arch == .aarch64) "macos-arm64" else "macos-x64",
-        .linux => if (builtin.cpu.arch == .aarch64) "linux-arm64" else "linux-x64",
+        .linux => if (builtin.cpu.arch == .aarch64) "linux-arm64" else "linux-x64-baseline",
         else => if (builtin.cpu.arch == .aarch64) "windows-arm64" else "windows-x64",
     };
 }
@@ -921,7 +921,7 @@ pub fn main(init: std.process.Init) !void {
         "toolchains",
         "bun",
         "1.5.0",
-        toolchainPlatformKey(),
+        bunCachePlatformKey(),
     });
     const vendored_bun = try std.fs.path.join(allocator, &.{
         vendored_root,
