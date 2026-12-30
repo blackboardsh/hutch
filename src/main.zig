@@ -33,7 +33,7 @@ const help_text_template =
     \\Usage:
     \\  hutch <entrypoint.js|entrypoint.ts> [args...]
     \\  hutch <script-name> [args...]
-    \\  hutch electrobun <init|update|config|sync|prepare|build|upload|publish|run|dev> [args...]
+    \\  hutch electrobun <init|update|config|sync|prepare|build|test|upload|publish|run|dev> [args...]
     \\  hutch install [package-manager-options...]
     \\  hutch pm [package-manager-arguments...]
     \\  hutch run [--if-configured] [script-name] [args...]

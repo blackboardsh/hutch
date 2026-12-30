@@ -289,8 +289,8 @@ pub fn run(
     defer cleanupCliTempDir(&ctx);
 
     const command = args[0];
-    if (!ctx.target.isNative() and (std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "dev") or std.mem.eql(u8, command, "init"))) {
-        ctx.writeStderr("hutch electrobun: --arch only selects a build target; run/dev/init require the native architecture\n", .{});
+    if (!ctx.target.isNative() and (std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "dev") or std.mem.eql(u8, command, "init"))) {
+        ctx.writeStderr("hutch electrobun: --arch only selects a build target; test/run/dev/init require the native architecture\n", .{});
         return error.CrossArchitectureExecutionUnsupported;
     }
 
@@ -336,6 +336,14 @@ pub fn run(
         const config = try loadConfigForPreparedOperation(&ctx, try parseBuildEnvironment(args[1..]));
         try runBuild(&ctx, config);
         return 0;
+    }
+
+    if (std.mem.eql(u8, command, "test")) {
+        const env = testBuildEnvironment(args[1..]) catch {
+            ctx.writeStderr("Usage: hutch electrobun test <spec.ts> [--env=dev|canary|stable]\n", .{});
+            return 1;
+        };
+        return testBuiltApp(&ctx, try loadConfigForPreparedOperation(&ctx, env), args[1]);
     }
 
     if (std.mem.eql(u8, command, "run")) {
@@ -386,6 +394,7 @@ fn printHelp(writer: anytype) !void {
         \\  hutch electrobun sync [--env=dev|canary|stable] [--arch=arm64|x64]
         \\  hutch electrobun prepare [--env=dev|canary|stable] [--arch=arm64|x64]
         \\  hutch electrobun build [--env=dev|canary|stable] [--arch=arm64|x64]
+        \\  hutch electrobun test <spec.ts> [--env=dev|canary|stable]
         \\  hutch electrobun upload [--release=<id>] [--app=<id>] [--artifacts=<dir>] [--dry-run]
         \\  hutch electrobun publish --release=<channel-version> [--audience=prerelease|public] [--app=<id>] [--dry-run]
         \\  hutch electrobun run [--env=dev|canary|stable] [--inspect[=address]|--inspect-wait[=address]|--inspect-brk[=address]]
@@ -4901,17 +4910,88 @@ fn buildAndSpawnBuiltApp(
     };
 }
 
-fn spawnBuiltAppWithReadLease(
-    ctx: *const Context,
-    config: CommandContext,
-    inspector: ?MainProcessInspector,
-) !RunningBuiltApp {
+fn testBuildEnvironment(args: []const [:0]const u8) !BuildEnvironment {
+    if (args.len < 1 or args.len > 2 or args[0].len == 0 or args[0][0] == '-' or
+        (args.len == 2 and !std.mem.startsWith(u8, args[1], "--env="))) return error.InvalidTestArguments;
+    return parseBuildEnvironment(args[1..]);
+}
+
+test "desktop tests require one spec and optionally a build environment" {
+    try std.testing.expectEqual(BuildEnvironment.dev, try testBuildEnvironment(&.{"counter.ts"}));
+    try std.testing.expectEqual(BuildEnvironment.stable, try testBuildEnvironment(&.{ "counter.ts", "--env=stable" }));
+    try std.testing.expectError(error.InvalidTestArguments, testBuildEnvironment(&.{}));
+    try std.testing.expectError(error.InvalidTestArguments, testBuildEnvironment(&.{"--env=dev"}));
+    try std.testing.expectError(error.InvalidTestArguments, testBuildEnvironment(&.{ "counter.ts", "extra" }));
+    try std.testing.expectError(error.InvalidBuildEnvironment, testBuildEnvironment(&.{ "counter.ts", "--env=invalid" }));
+}
+
+fn testBuiltApp(ctx: *const Context, config: CommandContext, spec: []const u8) !u8 {
+    const runtime = try resolveHelperRuntime(ctx);
+    defer runtime.close(ctx.io);
+    const tmp_dir = try ensureCliTempDir(ctx);
+    const loader = try std.fs.path.join(ctx.allocator, &.{ tmp_dir, "desktop-test.mjs" });
+    const plan = try std.fs.path.join(ctx.allocator, &.{ tmp_dir, "desktop-test.json" });
+    const source = try std.fmt.allocPrint(ctx.allocator, "import spec from {s};\nconsole.log(JSON.stringify(spec));\n", .{
+        try jsonStringLiteral(ctx, try absoluteProjectPath(ctx, spec)),
+    });
+    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = loader, .data = source });
+    const result = try std.process.run(ctx.allocator, ctx.io, .{
+        .argv = &.{ runtime.executable, loader },
+        .cwd = .{ .path = ctx.project_root },
+        .environ_map = ctx.environ_map,
+        .create_no_window = true,
+    });
+    defer ctx.allocator.free(result.stdout);
+    defer ctx.allocator.free(result.stderr);
+    if (result.stderr.len > 0) ctx.writeStderr("{s}", .{result.stderr});
+    if (termExitCode(result.term) != 0) return termExitCode(result.term);
+    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = plan, .data = result.stdout });
+
+    const lease = try prepareBuiltAppReadLease(ctx, config);
+    defer lease.close(ctx);
+    const paths = try getPlatformPaths(ctx, config.root);
+    const driver = try std.fs.path.join(ctx.allocator, &.{ paths.shared_dist_dir, "e2e", "e2e.py" });
+    if (!pathExists(ctx.io, driver)) {
+        ctx.writeStderr("Upgrade the project's Electrobun devkit to a version with desktop tests.\n", .{});
+        return 1;
+    }
+    const bundle = try appBundlePaths(ctx, config);
+    const launcher = try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() });
+    if (!pathExists(ctx.io, launcher)) {
+        ctx.writeStderr("Build the app first with hutch electrobun build --env={s}\n", .{buildEnvironmentName(config.build_env)});
+        return 1;
+    }
+    const python = ctx.environ_map.get("ELECTROBUN_TEST_PYTHON") orelse if (builtin.os.tag == .windows) "python" else "python3";
+    var environment = try ctx.environ_map.clone(ctx.allocator);
+    defer environment.deinit();
+    _ = environment.swapRemove(build_lock_environment_variable);
+    var child = try std.process.spawn(ctx.io, .{
+        .argv = &.{ python, "-B", driver, plan, launcher },
+        .cwd = .{ .path = ctx.project_root },
+        .environ_map = &environment,
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    defer child.kill(ctx.io);
+    return termExitCode(try child.wait(ctx.io));
+}
+
+fn prepareBuiltAppReadLease(ctx: *const Context, config: CommandContext) !BuildReadLease {
     try validateOutputConfiguration(ctx, config);
     try validateBuildLockIsolation(ctx, config);
     const build_lock = try acquireProjectBuildLock(ctx);
     defer build_lock.close(ctx.io);
     try prepareProjectForCommand(ctx, config);
-    const read_lease = try acquireProjectBuildReadLease(ctx);
+    return acquireProjectBuildReadLease(ctx);
+}
+
+fn spawnBuiltAppWithReadLease(
+    ctx: *const Context,
+    config: CommandContext,
+    inspector: ?MainProcessInspector,
+) !RunningBuiltApp {
+    const read_lease = try prepareBuiltAppReadLease(ctx, config);
     errdefer read_lease.close(ctx);
     return .{
         .child = try spawnBuiltApp(ctx, config, inspector),
