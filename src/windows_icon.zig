@@ -62,6 +62,19 @@ const windows_api = if (builtin.os.tag == .windows) struct {
         resource: *anyopaque,
     ) callconv(.winapi) windows.DWORD;
 
+    const Languages = struct {
+        ids: [256]u16 = undefined,
+        len: usize = 0,
+        fn collect(_: windows.HMODULE, _: ?*const anyopaque, _: ?*const anyopaque, lang: u16, user: usize) callconv(.winapi) windows.BOOL {
+            const self: *Languages = @ptrFromInt(user);
+            if (self.len >= self.ids.len) return .FALSE;
+            self.ids[self.len] = lang;
+            self.len += 1;
+            return .TRUE;
+        }
+    };
+    extern "kernel32" fn EnumResourceLanguagesW(module: windows.HMODULE, kind: ?*const anyopaque, name: ?*const anyopaque, callback: *const @TypeOf(Languages.collect), user: usize) callconv(.winapi) windows.BOOL;
+    const rt_version = 16;
     const rt_icon = 3;
     const rt_group_icon = 14;
     const app_icon_group = 1;
@@ -76,6 +89,38 @@ const windows_api = if (builtin.os.tag == .windows) struct {
         return @ptrFromInt(@as(usize, id));
     }
 } else struct {};
+
+pub fn stampVersion(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8, name: []const u8, version: []const u8) !void {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    const storage = try allocator.alloc(u16, 32767);
+    defer allocator.free(storage);
+    const bytes = try @import("windows_version.zig").encode(storage, name, version);
+    const path = try std.unicode.utf8ToUtf16LeAllocZ(allocator, executable_path);
+    defer allocator.free(path);
+    const kind = windows_api.intResource(windows_api.rt_version);
+    const id = windows_api.intResource(1);
+    // Replace every existing translation so a neutral or localized Bun
+    // resource cannot win over the application's English fallback.
+    var languages: windows_api.Languages = .{};
+    {
+        const module = windows_api.LoadLibraryExW(path.ptr, null, windows_api.load_library_as_datafile) orelse return error.LoadVersionResourceFailed;
+        defer _ = windows_api.FreeLibrary(module);
+        if (!windows_api.EnumResourceLanguagesW(module, kind, id, windows_api.Languages.collect, @intFromPtr(&languages)).toBool() and languages.len != 0) return error.EnumVersionLanguagesFailed;
+    }
+    if (languages.len == 0) {
+        languages.ids[0] = 1033;
+        languages.len = 1;
+    }
+    try clearAuthenticodeDirectory(io, executable_path);
+    const update = windows_api.BeginUpdateResourceW(path.ptr, .FALSE) orelse return error.BeginResourceUpdateFailed;
+    for (languages.ids[0..languages.len]) |lang| {
+        if (!windows_api.UpdateResourceW(update, kind, id, lang, bytes.ptr, @intCast(bytes.len)).toBool()) {
+            _ = windows_api.EndUpdateResourceW(update, .TRUE);
+            return error.VersionResourceUpdateFailed;
+        }
+    }
+    if (!windows_api.EndUpdateResourceW(update, .FALSE).toBool()) return error.EndResourceUpdateFailed;
+}
 
 pub fn embed(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8, ico: []const u8) !void {
     if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
@@ -339,6 +384,8 @@ test "Windows resource writer embeds icons into a PE fixture" {
 
     const ico = try testIco(allocator);
     defer allocator.free(ico);
+    try stampVersion(io, allocator, fixture_path, "Old Runtime", "1.0.0");
+    try stampVersion(io, allocator, fixture_path, "Test App", "2.5.0");
     try embed(io, allocator, fixture_path, ico);
 
     const fixture_utf16 = try std.unicode.utf8ToUtf16LeAllocZ(allocator, fixture_path);
@@ -350,6 +397,11 @@ test "Windows resource writer embeds icons into a PE fixture" {
     ) orelse return error.LoadPeFixtureFailed;
     defer _ = windows_api.FreeLibrary(module);
 
+    const info = windows_api.FindResourceExW(module, windows_api.intResource(16), windows_api.intResource(1), 0) orelse return error.MissingVersion;
+    const loaded = windows_api.LoadResource(module, info) orelse return error.LoadVersionFailed;
+    const ptr = windows_api.LockResource(loaded) orelse return error.LockVersionFailed;
+    var expected: [512]u16 = undefined;
+    try std.testing.expectEqualSlices(u8, try @import("windows_version.zig").encode(&expected, "Test App", "2.5.0"), @as([*]const u8, @ptrCast(ptr))[0..windows_api.SizeofResource(module, info)]);
     const icon_resource = windows_api.FindResourceExW(
         module,
         windows_api.intResource(windows_api.rt_icon),

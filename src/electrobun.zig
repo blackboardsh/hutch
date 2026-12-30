@@ -7357,6 +7357,16 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
 
     try buildViews(ctx, config, platform_paths, bundle.app_code_dir);
     try copyStaticAssets(ctx, config.root, bundle.app_code_dir);
+    // Only edit staged copies, before hooks, hashing and Authenticode. AOT
+    // executables carry a Bun overlay and are emitted separately below.
+    if (builtin.os.tag == .windows) {
+        const name = try getAppName(ctx, config.root);
+        const version = try getAppVersion(ctx, config.root);
+        try windows_icon.stampVersion(ctx.io, ctx.allocator, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() }), name, version);
+        if (main_process == .bun and !bun_aot) {
+            try windows_icon.stampVersion(ctx.io, ctx.allocator, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, bunBinaryFileName() }), name, version);
+        }
+    }
     // Let Bun embed the Windows icon while emitting the native executable.
     try installBundleAssets(ctx, config, bundle, !bun_aot);
 
