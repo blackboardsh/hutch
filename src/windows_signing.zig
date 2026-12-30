@@ -223,7 +223,7 @@ pub fn signFile(runtime: Runtime, config: Config, build_root: []const u8, target
     }
     // Some SIP providers select by extension. Signing a temporary .exe also
     // covers extensionless uninstall and .node files without changing shipped names.
-    const ordinary_extension = std.ascii.endsWithIgnoreCase(target, ".exe") or std.ascii.endsWithIgnoreCase(target, ".dll");
+    const ordinary_extension = std.ascii.endsWithIgnoreCase(target, ".exe") or std.ascii.endsWithIgnoreCase(target, ".dll") or std.ascii.endsWithIgnoreCase(target, ".msix");
     const temporary = try std.fs.path.join(runtime.allocator, &.{ build_root, ".hutch-signing-target.exe" });
     const sign_path = if (ordinary_extension) target else temporary;
     defer if (!ordinary_extension) std.Io.Dir.cwd().deleteFile(runtime.io, temporary) catch {};

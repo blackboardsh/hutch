@@ -1313,6 +1313,12 @@ fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
         return;
     }
 
+    if (try packageTarget(config.root, builtin.os.tag)) |target| {
+        try packageExternal(ctx, config, target);
+        try runHook(ctx, config, "postPackage", null);
+        return;
+    }
+
     // Expanded output is the payload itself. Let postWrap finish that tree
     // before its hash, signature and update archive are finalized.
     const expanded = try expandedMacosBundle(config.root);
@@ -1330,6 +1336,113 @@ fn runPostWrapHook(ctx: *const Context, config: CommandContext, bundle: AppBundl
     defer wrapper_env.deinit();
     try wrapper_env.put("ELECTROBUN_WRAPPER_BUNDLE_PATH", bundle.bundle_root);
     try runHook(ctx, config, "postWrap", &wrapper_env);
+}
+
+const PackageTarget = enum { portable, msix, pkg };
+
+fn packageTarget(root: std.json.Value, os: std.Target.Os.Tag) !?PackageTarget {
+    const build = getObjectField(root, "build") orelse return null;
+    const platform = getObjectFieldFromObject(build, switch (os) {
+        .windows => "win",
+        .macos => "mac",
+        else => return null,
+    }) orelse return null;
+    const value = platform.get("packageTarget") orelse return null;
+    if (value != .string) return error.InvalidPackageTarget;
+    const target = std.meta.stringToEnum(PackageTarget, value.string) orelse return error.InvalidPackageTarget;
+    if ((target == .pkg) != (os == .macos)) return error.InvalidPackageTarget;
+    return target;
+}
+
+test "alternative package targets are explicit and platform-specific" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "portable", "msix", "pkg", "unknown" }) |name| {
+        const json = try std.fmt.allocPrint(a, "{{\"build\":{{\"win\":{{\"packageTarget\":\"{s}\"}},\"mac\":{{\"packageTarget\":\"{s}\"}}}}}}", .{ name, name });
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+        if (std.mem.eql(u8, name, "portable") or std.mem.eql(u8, name, "msix")) {
+            try std.testing.expectEqualStrings(name, @tagName((try packageTarget(root, .windows)).?));
+        } else try std.testing.expectError(error.InvalidPackageTarget, packageTarget(root, .windows));
+        if (std.mem.eql(u8, name, "pkg")) {
+            try std.testing.expectEqual(PackageTarget.pkg, (try packageTarget(root, .macos)).?);
+        } else try std.testing.expectError(error.InvalidPackageTarget, packageTarget(root, .macos));
+        try std.testing.expect(try packageTarget(root, .linux) == null);
+    }
+}
+
+fn packageInput(ctx: *const Context, platform: std.json.ObjectMap, key: []const u8) ![]const u8 {
+    const input = getStringFieldFromObject(platform, key) orelse return error.MissingPackageInput;
+    if (input.len == 0) return error.MissingPackageInput;
+    const path = try absoluteProjectPath(ctx, input);
+    const stat = std.Io.Dir.cwd().statFile(ctx.io, path, .{}) catch return error.MissingPackageInput;
+    const assets = std.mem.eql(u8, key, "msixAssets");
+    if ((assets and stat.kind != .directory) or (!assets and stat.kind != .file)) return error.InvalidPackageInput;
+    return std.Io.Dir.cwd().realPathFileAlloc(ctx.io, path, ctx.allocator);
+}
+
+// These targets own their entire distribution. Never generate a managed
+// installer, self-update feed or patch for an externally installed app.
+fn packageExternal(ctx: *const Context, config: CommandContext, target: PackageTarget) !void {
+    const platform = platformBuildObject(config.root).?;
+    const bundle = try appBundlePaths(ctx, config);
+    const app = try artifactAppFileName(ctx, config);
+    const a = ctx.allocator;
+    switch (target) {
+        .portable => {
+            const filename = try std.mem.concat(a, u8, &.{ app, ".exe" });
+            try copyPathWithin(ctx, bundle.bundle_root, try std.fs.path.join(a, &.{ bundle.exec_dir, launcherFileName() }), try safeOutputJoin(ctx, bundle.bundle_root, filename));
+        },
+        .msix => {
+            try copyPathWithin(ctx, bundle.bundle_root, try packageInput(ctx, platform, "msixManifest"), try safeOutputJoin(ctx, bundle.bundle_root, "AppxManifest.xml"));
+            const assets = try packageInput(ctx, platform, "msixAssets");
+            const root = try std.Io.Dir.cwd().realPathFileAlloc(ctx.io, bundle.bundle_root, a);
+            if (outputPathsEqual(root, assets) or outputPathHasParent(root, assets) or outputPathHasParent(assets, root)) return error.InvalidPackageInput;
+            try copyPathWithin(ctx, bundle.bundle_root, assets, try safeOutputJoin(ctx, bundle.bundle_root, "Assets"));
+        },
+        .pkg => {
+            const entitlements = getObjectFieldFromObject(platform, "entitlements") orelse return error.MissingAppSandbox;
+            if (!getBoolFieldFromObject(entitlements, "com.apple.security.app-sandbox")) return error.MissingAppSandbox;
+            try copyPathWithin(ctx, bundle.bundle_root, try packageInput(ctx, platform, "provisioningProfile"), try safeOutputJoin(ctx, bundle.bundle_root, "Contents/embedded.provisionprofile"));
+        },
+    }
+    try runPostWrapHook(ctx, config, bundle);
+    const hash = try hashBundle(ctx, bundle.bundle_root, &.{ @tagName(target), app, try getAppIdentifier(ctx, config), try getAppVersion(ctx, config.root) });
+    try writeVersionMetadata(ctx, config, bundle, hash);
+
+    const artifacts = try artifactOutputRoot(ctx, config.root);
+    try recreateDirWithin(ctx, ctx.project_root, artifacts);
+    const filename = try std.fmt.allocPrint(a, "{s}-{s}{s}", .{ try installerPlatformPrefix(ctx, config), app, switch (target) {
+        .portable => "-portable",
+        .msix => ".msix",
+        .pkg => ".pkg",
+    } });
+    const output = try safeOutputJoin(ctx, artifacts, filename);
+    switch (target) {
+        .portable, .msix => {
+            const signing = try windowsSigningConfig(ctx, config);
+            if (signing) |identity| try windows_signing.signBundle(windowsSigningRuntime(ctx), identity, bundle.build_root, bundle.bundle_root);
+            if (target == .portable) {
+                try copyPathWithin(ctx, artifacts, bundle.bundle_root, output);
+            } else {
+                // Partner Center signs Store submissions. Configured local
+                // signatures must match Identity Publisher in AppxManifest.
+                const tool = ctx.environ_map.get("ELECTROBUN_MAKEAPPX") orelse "makeappx.exe";
+                try runReleaseCommand(ctx, &.{ tool, "pack", "/d", bundle.bundle_root, "/p", output, "/o" }, ctx.project_root, null);
+                if (signing) |identity| try windows_signing.signFile(windowsSigningRuntime(ctx), identity, bundle.build_root, output);
+            }
+        },
+        .pkg => {
+            const app_identity = ctx.environ_map.get("ELECTROBUN_DEVELOPER_ID") orelse return error.MissingDeveloperId;
+            if (app_identity.len == 0 or std.mem.eql(u8, app_identity, "-")) return error.MissingDeveloperId;
+            const identity = ctx.environ_map.get("ELECTROBUN_INSTALLER_ID") orelse return error.MissingInstallerIdentity;
+            if (identity.len == 0 or std.mem.eql(u8, identity, "-")) return error.MissingInstallerIdentity;
+            try codesignBundle(ctx, config, bundle.bundle_root, try writeEntitlementsFile(ctx, config));
+            try runReleaseCommand(ctx, &.{ "/usr/bin/productbuild", "--component", bundle.bundle_root, "/Applications", "--sign", identity, output }, ctx.project_root, null);
+            try runReleaseCommand(ctx, &.{ "/usr/sbin/pkgutil", "--check-signature", output }, ctx.project_root, null);
+        },
+    }
+    ctx.writeStdout("created {s} distribution: {s}\n", .{ @tagName(target), output });
 }
 
 fn expandedMacosBundle(root: std.json.Value) !bool {
@@ -2097,11 +2210,17 @@ fn writeVersionMetadata(
     try object.put(ctx.allocator, "version", .{ .string = try getAppVersion(ctx, config.root) });
     try object.put(ctx.allocator, "hash", .{ .string = hash });
     try object.put(ctx.allocator, "channel", .{ .string = buildEnvironmentName(config.build_env) });
-    try object.put(ctx.allocator, "baseUrl", .{ .string = try releaseBaseUrl(ctx, config.root) });
-    if (try releaseFeedName(config.root)) |feed| try object.put(ctx.allocator, "feedName", .{ .string = feed });
-    if (try releaseUpdateProxy(config.root)) |proxy| try object.put(ctx.allocator, "updateProxy", .{ .string = proxy });
-    try object.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
-    if (releaseManagedConfig(config.root) != null) try object.put(ctx.allocator, "managed", try managedVersionMetadata(ctx, config.root));
+    if (try packageTarget(config.root, builtin.os.tag)) |target| {
+        try object.put(ctx.allocator, "packageTarget", .{ .string = @tagName(target) });
+        try object.put(ctx.allocator, "baseUrl", .{ .string = "" });
+        try object.put(ctx.allocator, "updateAuthority", .{ .string = if (target == .portable) "none" else "external" });
+    } else {
+        try object.put(ctx.allocator, "baseUrl", .{ .string = try releaseBaseUrl(ctx, config.root) });
+        if (try releaseFeedName(config.root)) |feed| try object.put(ctx.allocator, "feedName", .{ .string = feed });
+        if (try releaseUpdateProxy(config.root)) |proxy| try object.put(ctx.allocator, "updateProxy", .{ .string = proxy });
+        try object.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
+        if (releaseManagedConfig(config.root) != null) try object.put(ctx.allocator, "managed", try managedVersionMetadata(ctx, config.root));
+    }
     try object.put(ctx.allocator, "name", .{ .string = try artifactAppFileName(ctx, config) });
     // `name` is the channel-qualified filesystem artifact name retained for
     // updater compatibility. Native update integration needs the developer's
@@ -3242,6 +3361,24 @@ fn codesignBundle(
     }
 
     ctx.writeStdout("code signing app bundle...\n", .{});
+    // App Store child executables inherit the parent sandbox. Do not grant
+    // them the application's profile-bound entitlements or sign libraries
+    // with sandbox rights.
+    const inherit_rights = if (try packageTarget(config.root, builtin.os.tag) == .pkg) blk: {
+        var rights: std.json.ObjectMap = .empty;
+        defer rights.deinit(ctx.allocator);
+        try rights.put(ctx.allocator, "com.apple.security.app-sandbox", .{ .bool = true });
+        try rights.put(ctx.allocator, "com.apple.security.inherit", .{ .bool = true });
+        const path = try std.mem.concat(ctx.allocator, u8, &.{ entitlements_path, ".inherit.plist" });
+        const contents = try entitlementsPlist(ctx.allocator, rights);
+        defer ctx.allocator.free(contents);
+        try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = contents });
+        break :blk path;
+    } else null;
+    defer if (inherit_rights) |path| {
+        std.Io.Dir.cwd().deleteFile(ctx.io, path) catch {};
+        ctx.allocator.free(path);
+    };
     var engine_rights: ?[]const u8 = null;
     defer if (engine_rights) |path| {
         std.Io.Dir.cwd().deleteFile(ctx.io, path) catch {};
@@ -3257,7 +3394,7 @@ fn codesignBundle(
             ctx,
             developer_id,
             target.path,
-            if (target.is_macho and isJavaScriptHelper(config.helpers, target.relative_path)) blk: {
+            if (inherit_rights != null and machOUsesEntitlements(target.relative_path)) inherit_rights else if (target.is_macho and isJavaScriptHelper(config.helpers, target.relative_path)) blk: {
                 if (engine_rights == null) engine_rights = try engineEntitlements(ctx, config, entitlements_path);
                 break :blk engine_rights;
             } else if (target.is_macho and machOUsesEntitlements(target.relative_path) and !isCustomSidecar(config, target.relative_path)) entitlements_path else null,
@@ -3269,7 +3406,7 @@ fn codesignBundle(
             ctx,
             developer_id,
             target.path,
-            if (std.mem.endsWith(u8, target.relative_path, ".app") and !isCustomSidecar(config, target.relative_path)) entitlements_path else null,
+            if (std.mem.endsWith(u8, target.relative_path, ".app") and !isCustomSidecar(config, target.relative_path)) inherit_rights orelse entitlements_path else null,
             true,
         );
     }
@@ -7284,7 +7421,13 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     }
 
     try launch_associations.write(ctx.allocator, ctx.io, builtin.os.tag, config.root, bundle.resources_dir);
-    try copyBundledUninstallManager(ctx, bundle, platform_paths);
+    const external = if (config.build_env == .dev) null else try packageTarget(config.root, builtin.os.tag);
+    if (external == null) try copyBundledUninstallManager(ctx, bundle, platform_paths);
+    const include_tools = if (external == .portable) blk: {
+        const setting = platformBuildObject(config.root).?.get("portableUpdateTools") orelse break :blk false;
+        if (setting != .bool) return error.InvalidPortableUpdateTools;
+        break :blk setting.bool;
+    } else external == null;
     try copyPath(ctx, platform_paths.launcher, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() }));
     if (main_process == .bun and !bun_aot) {
         try copyBundledBun(ctx, config.root, platform_paths, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, bunBinaryFileName() }));
@@ -7302,10 +7445,10 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     );
     try copyPath(ctx, native_wrapper_source, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.native_wrapper) }));
     try copyPath(ctx, platform_paths.libasar, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.libasar) }));
-    if (pathExists(ctx.io, platform_paths.bspatch)) {
+    if (include_tools and pathExists(ctx.io, platform_paths.bspatch)) {
         try copyPath(ctx, platform_paths.bspatch, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.bspatch) }));
     }
-    if (pathExists(ctx.io, platform_paths.zig_zstd)) {
+    if (include_tools and pathExists(ctx.io, platform_paths.zig_zstd)) {
         try copyPath(ctx, platform_paths.zig_zstd, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.zig_zstd) }));
     }
 
