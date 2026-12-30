@@ -1287,6 +1287,9 @@ fn runBuild(ctx: *const Context, config: CommandContext) !void {
 }
 
 fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
+    // Validate the installed release settings before removing a usable build.
+    _ = try releaseFeedName(config.root);
+    _ = try releaseUpdateProxy(config.root);
     if (try windowsSigningConfig(ctx, config)) |signing| {
         windows_signing.preflight(windowsSigningRuntime(ctx), signing) catch |err| {
             ctx.writeStderr("hutch electrobun: Windows signing prerequisites failed: {t}. Install Windows SDK SignTool or set ELECTROBUN_WINDOWS_SIGNTOOL; Azure also needs ELECTROBUN_WINDOWS_SIGNING_DLIB.\n", .{err});
@@ -1495,14 +1498,7 @@ const BundleHashEntry = struct {
     }
 };
 
-fn prepareRelease(ctx: *const Context, config: CommandContext) !ReleaseState {
-    // Fail before packaging a payload if an opted-in installer has no valid
-    // public download endpoint or has non-object application settings.
-    if (try headlessInstallerConfig(config.root) != null) _ = try headlessInstallerMetadataJson(ctx, config);
-    _ = try installerShowsProgress(config.root);
-    const platform_paths = try getPlatformPaths(ctx, config.root);
-    const bundle = try appBundlePaths(ctx, config);
-    const app_file_name = try artifactAppFileName(ctx, config);
+fn releaseBundleHash(ctx: *const Context, config: CommandContext, bundle_root: []const u8, app_file_name: []const u8) ![]const u8 {
     const semantic_fields = [_][]const u8{
         try getAppIdentifier(ctx, config),
         try getAppName(ctx, config.root),
@@ -1513,7 +1509,24 @@ fn prepareRelease(ctx: *const Context, config: CommandContext) !ReleaseState {
         ctx.target.archName(),
         app_file_name,
     };
-    const hash = try hashBundle(ctx, bundle.bundle_root, &semantic_fields);
+    // version.json is written after hashing. Include its opt-in routing
+    // settings without changing hashes for apps using the original defaults.
+    const feed = try releaseFeedName(config.root);
+    const proxy = try releaseUpdateProxy(config.root);
+    if (feed == null and proxy == null) return hashBundle(ctx, bundle_root, &semantic_fields);
+    const extended = semantic_fields ++ [_][]const u8{ feed orelse "", proxy orelse "" };
+    return hashBundle(ctx, bundle_root, &extended);
+}
+
+fn prepareRelease(ctx: *const Context, config: CommandContext) !ReleaseState {
+    // Fail before packaging a payload if an opted-in installer has no valid
+    // public download endpoint or has non-object application settings.
+    if (try headlessInstallerConfig(config.root) != null) _ = try headlessInstallerMetadataJson(ctx, config);
+    _ = try installerShowsProgress(config.root);
+    const platform_paths = try getPlatformPaths(ctx, config.root);
+    const bundle = try appBundlePaths(ctx, config);
+    const app_file_name = try artifactAppFileName(ctx, config);
+    const hash = try releaseBundleHash(ctx, config, bundle.bundle_root, app_file_name);
     try writeVersionMetadata(ctx, config, bundle, hash);
     const flatpak_payload_path = if (builtin.os.tag == .linux and flatpakEnabled(config.root))
         try stageFlatpakPayload(ctx, bundle)
@@ -1599,6 +1612,9 @@ fn removeAsciiSpaces(allocator: std.mem.Allocator, value: []const u8) ![]const u
 fn releaseFeedName(root: std.json.Value) !?[]const u8 {
     const release = getObjectField(root, "release") orelse return null;
     const value = release.get("feedName") orelse return null;
+    // Managed upload and activation key each platform to one canonical
+    // manifest and checksum. A variant feed needs a self-hosted directory.
+    if (releaseManagedConfig(root) != null) return error.ReleaseFeedNameRequiresSelfHosting;
     if (value != .string or value.string.len == 0 or value.string.len > 32) return error.InvalidReleaseFeedName;
     for (value.string) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return error.InvalidReleaseFeedName;
     return value.string;
@@ -13444,6 +13460,29 @@ test "release bundle hashes are deterministic and content sensitive" {
     const first = try hashBundle(&ctx, bundle_root, &semantic_fields);
     const second = try hashBundle(&ctx, bundle_root, &semantic_fields);
     try std.testing.expectEqualStrings(first, second);
+    var config: CommandContext = .{
+        .raw_json = "",
+        .build_env = .stable,
+        .root = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+            \\{"app":{"name":"Example App","identifier":"com.example.application","version":"1.0.0"},"release":{"baseUrl":"https://updates.example.test"}}
+        , .{}),
+    };
+    try std.testing.expectEqualStrings(first, try releaseBundleHash(&ctx, config, bundle_root, "ExampleApp"));
+    const release = &config.root.object.getPtr("release").?.object;
+    try release.put(allocator, "updateProxy", .{ .string = "http://proxy.lan:8080" });
+    const proxied = try releaseBundleHash(&ctx, config, bundle_root, "ExampleApp");
+    try std.testing.expect(!std.mem.eql(u8, first, proxied));
+    try release.put(allocator, "updateProxy", .{ .string = "http://proxy.lan:8090" });
+    try std.testing.expect(!std.mem.eql(u8, proxied, try releaseBundleHash(&ctx, config, bundle_root, "ExampleApp")));
+    _ = release.swapRemove("updateProxy");
+    try release.put(allocator, "feedName", .{ .string = "Lite" });
+    const named = try releaseBundleHash(&ctx, config, bundle_root, "ExampleApp");
+    try std.testing.expect(!std.mem.eql(u8, first, named));
+    try release.put(allocator, "feedName", .{ .string = "Pro" });
+    try std.testing.expect(!std.mem.eql(u8, named, try releaseBundleHash(&ctx, config, bundle_root, "ExampleApp")));
+    try release.put(allocator, "managed", .{ .object = .empty });
+    try std.testing.expectError(error.ReleaseFeedNameRequiresSelfHosting, releaseFeedName(config.root));
+
     const metadata_changed = try hashBundle(&ctx, bundle_root, &changed_semantic_fields);
     try std.testing.expect(!std.mem.eql(u8, first, metadata_changed));
 
