@@ -7594,9 +7594,10 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
 
     try buildViews(ctx, config, platform_paths, bundle.app_code_dir);
     try copyStaticAssets(ctx, config.root, bundle.app_code_dir);
-    // Only edit staged copies, before hooks, hashing and Authenticode. AOT
-    // executables carry a Bun overlay and are emitted separately below.
-    if (builtin.os.tag == .windows) {
+    // Version resources describe the distributed application. Leave dev
+    // runtime bytes alone so rebuilding does not rewrite the entire Bun PE.
+    // AOT executables carry a Bun overlay and are emitted separately below.
+    if (builtin.os.tag == .windows and config.build_env != .dev) {
         const name = try getAppName(ctx, config.root);
         const version = try getAppVersion(ctx, config.root);
         try windows_icon.stampVersion(ctx.io, ctx.allocator, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() }), name, version);

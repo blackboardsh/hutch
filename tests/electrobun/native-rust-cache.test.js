@@ -160,6 +160,11 @@ fn main() {
     }
 
     buildAndRun("app-first:db-first:1", 1);
+    if (process.platform === "win32") {
+      // This devkit uses an opaque launcher stub. Only distribution builds
+      // should require PE version resources and rewrite the staged copy.
+      assert.deepEqual(readFileSync(join(dirname(executable), "launcher.exe")), readFileSync(join(core, "launcher.exe")));
+    }
     // Observe the old location too so the negative control fails on actual
     // recompilation at the second build, rather than merely on the path choice.
     const initialArtifactRoot = existsSync(cache) ? cache : join(buildRoot, "rust-target");
