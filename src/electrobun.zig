@@ -10889,7 +10889,7 @@ const windows_auto_grant_permissions = [_][]const u8{
     "notifications",
 };
 
-fn appendWindowsAutoGrantPermissions(
+fn appendWindowsWebView2Settings(
     allocator: std.mem.Allocator,
     metadata: *std.json.ObjectMap,
     root: std.json.Value,
@@ -10898,6 +10898,10 @@ fn appendWindowsAutoGrantPermissions(
     if (!target_is_windows) return;
     const build = getObjectField(root, "build") orelse return;
     const windows = getObjectFieldFromObject(build, "win") orelse return;
+    if (windows.get("webview2PasswordAutosave")) |autosave| {
+        if (autosave != .bool) return error.InvalidConfig;
+        try metadata.put(allocator, "webview2PasswordAutosave", autosave);
+    }
     const configured = windows.get("autoGrantPermissions") orelse return;
     if (configured != .array) return error.InvalidConfig;
 
@@ -11913,7 +11917,7 @@ fn bundledRuntimeMetadataJson(
         try metadata.put(ctx.allocator, "insights", insights);
     }
     try metadata.put(ctx.allocator, "runtime", runtime_value);
-    try appendWindowsAutoGrantPermissions(ctx.allocator, &metadata, config.root, builtin.os.tag == .windows);
+    try appendWindowsWebView2Settings(ctx.allocator, &metadata, config.root, builtin.os.tag == .windows);
 
     if (platform) |value| {
         if (value.get("chromiumFlags")) |chromium_flags| {
@@ -12384,6 +12388,25 @@ test "paired build-time and devkit-pinned Cottontail releases retain distinct re
     try std.testing.expectEqualStrings("0.5.0", objects.items[1].version);
 }
 
+test "WebView2 password autosave requires an explicit Windows boolean independent of permission grants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"win":{"webview2PasswordAutosave":true}}}
+    , .{});
+    var metadata: std.json.ObjectMap = .empty;
+    try appendWindowsWebView2Settings(allocator, &metadata, root, false);
+    try std.testing.expect(metadata.get("webview2PasswordAutosave") == null);
+    try appendWindowsWebView2Settings(allocator, &metadata, root, true);
+    try std.testing.expect(metadata.get("webview2PasswordAutosave").?.bool);
+
+    const invalid = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"build":{"win":{"webview2PasswordAutosave":"true"}}}
+    , .{});
+    try std.testing.expectError(error.InvalidConfig, appendWindowsWebView2Settings(allocator, &metadata, invalid, true));
+}
+
 test "Windows runtime metadata validates and deduplicates auto-granted permissions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -12397,14 +12420,14 @@ test "Windows runtime metadata validates and deduplicates auto-granted permissio
     );
 
     var metadata: std.json.ObjectMap = .empty;
-    try appendWindowsAutoGrantPermissions(allocator, &metadata, root, true);
+    try appendWindowsWebView2Settings(allocator, &metadata, root, true);
     const permissions = metadata.get("autoGrantPermissions").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), permissions.len);
     try std.testing.expectEqualStrings("microphone", permissions[0].string);
     try std.testing.expectEqualStrings("camera", permissions[1].string);
 
     var non_windows_metadata: std.json.ObjectMap = .empty;
-    try appendWindowsAutoGrantPermissions(allocator, &non_windows_metadata, root, false);
+    try appendWindowsWebView2Settings(allocator, &non_windows_metadata, root, false);
     try std.testing.expect(non_windows_metadata.get("autoGrantPermissions") == null);
 
     const invalid = try std.json.parseFromSliceLeaky(
@@ -12417,7 +12440,7 @@ test "Windows runtime metadata validates and deduplicates auto-granted permissio
     var invalid_metadata: std.json.ObjectMap = .empty;
     try std.testing.expectError(
         error.InvalidConfig,
-        appendWindowsAutoGrantPermissions(allocator, &invalid_metadata, invalid, true),
+        appendWindowsWebView2Settings(allocator, &invalid_metadata, invalid, true),
     );
 }
 
