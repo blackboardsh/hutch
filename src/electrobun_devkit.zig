@@ -429,7 +429,7 @@ fn projectionPaths(
 fn projectionMarker(allocator: std.mem.Allocator, resolution: Resolution) ![]const u8 {
     return std.fmt.allocPrint(
         allocator,
-        "schema=1\nelectrobun={s}\ntarget={s}-{s}\nsource-manifest-sha256={s}\n",
+        "schema=2\nelectrobun={s}\ntarget={s}-{s}\nsource-manifest-sha256={s}\n",
         .{ resolution.version, resolution.target.osName(), resolution.target.archName(), resolution.source_manifest_sha256 },
     );
 }
@@ -578,7 +578,6 @@ fn writeProjectionTsconfig(
     }
 
     var compiler_options: std.json.ObjectMap = .empty;
-    try compiler_options.put(allocator, "baseUrl", .{ .string = "." });
     try compiler_options.put(allocator, "paths", .{ .object = paths });
     var tsconfig: std.json.ObjectMap = .empty;
     try tsconfig.put(allocator, "compilerOptions", .{ .object = compiler_options });
@@ -1464,6 +1463,23 @@ test "v2 devkit projects an atomic package facade and TypeScript paths" {
         arena.allocator(),
         .limited(128 * 1024),
     );
+    try std.testing.expect(std.mem.indexOf(u8, tsconfig, "baseUrl") == null);
+
+    // Re-project an existing pre-TS7 config even if the SDK itself is unchanged.
+    const old_marker = try arena.allocator().dupe(u8, try projectionMarker(arena.allocator(), resolution));
+    old_marker["schema=".len] = '1';
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena.allocator(), &.{ projection.root, ".complete" }),
+        .data = old_marker,
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = projection.tsconfig, .data = "old" });
+    _ = try project(io, arena.allocator(), project_root, resolution, .{});
+    try std.testing.expectEqualStrings(tsconfig, try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        projection.tsconfig,
+        arena.allocator(),
+        .limited(128 * 1024),
+    ));
     try std.testing.expect(std.mem.indexOf(u8, tsconfig, "electrobun/main") != null);
     try std.testing.expect(std.mem.indexOf(u8, tsconfig, "./api/sdks/main/index.ts") != null);
 
