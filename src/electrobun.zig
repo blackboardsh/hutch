@@ -8460,7 +8460,9 @@ fn buildViews(ctx: *const Context, config: CommandContext, platform_paths: Platf
         const source_path = try absoluteProjectPath(ctx, entrypoint);
         const views_root = try safeOutputJoin(ctx, app_dir, "views");
         const output_dir = try safeOutputJoin(ctx, views_root, view_name);
-        const output_file = try safeOutputJoin(ctx, output_dir, "index.js");
+        // HTML bundles include their scripts, stylesheets and referenced assets.
+        const html = std.ascii.eqlIgnoreCase(std.fs.path.extension(entrypoint), ".html");
+        const output_file = try safeOutputJoin(ctx, output_dir, if (html) "index.html" else "index.js");
 
         try createOutputDirWithin(ctx, app_dir, output_dir);
         try ensureOutputTargetWithin(ctx, app_dir, output_file);

@@ -497,3 +497,51 @@ export default { observed: { cottontail: process.versions.cottontail } };
     assert.equal(experimentalConfig.build.mainProcess, "bun", "explicit helper selection must not change the app runtime");
   }
 });
+
+test("Bun keeps direct and transitive CSS separate from main and view scripts", t => {
+  const bun = runtimeFixture("bun");
+  const directory = mkdtempSync(join(tmpdir(), "hutch-css-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const spec = join(directory, "spec.json");
+  writeFileSync(join(directory, "theme.css"), "body { color: rebeccapurple }");
+  writeFileSync(join(directory, "child.ts"), 'import "./theme.css"');
+  for (const platform of ["neutral", "browser"]) {
+    for (const dependency of ["theme.css", "child.ts"]) {
+      const output = join(directory, platform, dependency);
+      writeFileSync(join(directory, "source.ts"), `import "./${dependency}"; console.log("worker-marker");`);
+      writeFileSync(spec, JSON.stringify({
+        entryPoints: ["./source.ts"], platform, outfile: join(output, "index.js"), sourcemap: "linked",
+      }));
+      expectSuccess(run(bun, [join(helperRoot, "build_helper.js"), spec], directory));
+      assert.match(readFileSync(join(output, "index.js"), "utf8"), /worker-marker/);
+      assert.match(readFileSync(join(output, "index.css"), "utf8"), /body/);
+      for (const file of ["index.js", "index.css"]) {
+        assert.equal(JSON.parse(readFileSync(join(output, file + ".map"), "utf8")).version, 3);
+      }
+    }
+  }
+});
+
+test("Bun HTML view keeps the page and its generated assets and maps together", t => {
+  const bun = runtimeFixture("bun");
+  const directory = mkdtempSync(join(tmpdir(), "hutch-html-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const spec = join(directory, "spec.json");
+  const output = join(directory, "main");
+  writeFileSync(join(directory, "page.html"), '<html><head><link rel="stylesheet" href="./style.css"></head><body><img src="./logo.svg"><script type="module" src="./source.ts"></script></body></html>');
+  writeFileSync(join(directory, "style.css"), "body { color: navy }");
+  writeFileSync(join(directory, "logo.svg"), "<svg></svg>");
+  writeFileSync(join(directory, "source.ts"), 'console.log("view-marker")');
+  writeFileSync(spec, JSON.stringify({
+    entryPoints: ["./page.html"], platform: "browser", outfile: join(output, "index.html"), sourcemap: "linked",
+    alias: { "electrobun/view": "./view.ts" },
+  }));
+  expectSuccess(run(bun, [join(helperRoot, "build_helper.js"), spec], directory));
+  const page = readFileSync(join(output, "index.html"), "utf8");
+  for (const [extension, marker] of [["js", /view-marker/], ["css", /body/], ["svg", /<svg/]]) {
+    const ref = page.match(new RegExp(`(?:src|href)="(\\./[^"]+\\.${extension})"`))?.[1];
+    assert.ok(ref, page);
+    assert.match(readFileSync(join(output, ref), "utf8"), marker);
+    if (extension !== "svg") assert.ok(existsSync(join(output, ref + ".map")));
+  }
+});

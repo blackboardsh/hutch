@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 
 // Run in an isolated Bun process: nested Bun.build calls from onResolve can
 // deadlock. Capture the native build resolver's selected file without loading
@@ -103,9 +103,13 @@ if (outfile) {
   delete options.outdir;
   // Keep generated source-map references consistent with Hutch's exact output
   // filename, including main entrypoints that are not named index.ts.
+  // Bun applies entry naming to extracted CSS too. Preserve literal names for
+  // custom extensions (e.g. .mjs) and the esbuild-compatible Cottontail helper.
+  const extension = extname(outfile);
+  const useExtension = !process.versions.cottontail && [".js", ".html"].includes(extension);
   options.naming = {
     ...(typeof options.naming === "object" ? options.naming : {}),
-    entry: basename(outfile),
+    entry: useExtension ? basename(outfile, extension) + ".[ext]" : basename(outfile),
   };
 } else if (outdir) options.outdir = outdir;
 
@@ -194,16 +198,17 @@ try {
 
   if (outfile) {
     mkdirSync(dirname(outfile), { recursive: true });
-    const entryOutput = result.outputs.find((output) => output.kind === "entry-point") ?? result.outputs[0];
-    if (!entryOutput) throw new Error("JavaScript build produced no entry-point output");
-    await Bun.write(outfile, entryOutput);
-
+    // An HTML build can return a generated script before the page. Both are
+    // entry points. Preserve each artifact's name, including chunk maps.
+    const entryOutput = process.versions.cottontail
+      ? result.outputs.find(output => output.kind === "entry-point") ?? result.outputs[0]
+      : result.outputs.find(output => output.kind === "entry-point" && basename(output.path) === basename(outfile));
+    if (!entryOutput) throw new Error(`Build produced no entry point named ${basename(outfile)}`);
     for (const output of result.outputs) {
-      if (output === entryOutput) continue;
-      const outputName = basename(output.path);
-      const destination = outputName.endsWith(".js.map")
-        ? `${outfile}.map`
-        : join(dirname(outfile), outputName);
+      const name = basename(output.path);
+      const destination = output === entryOutput ? outfile
+        : process.versions.cottontail && name.endsWith(".js.map") ? `${outfile}.map`
+        : join(dirname(outfile), name);
       await Bun.write(destination, output);
     }
   }
