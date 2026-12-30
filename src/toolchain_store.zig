@@ -174,7 +174,7 @@ pub fn resolveManagedBunForTargetUnderGraph(
     try validateVersion(.bun, version);
     const home = try release_store.hutchHome(init, allocator);
     const platform = try target.platformKey();
-    const root = try std.fs.path.join(allocator, &.{ home, "toolchains", "bun", version, platform });
+    const root = try std.fs.path.join(allocator, &.{ home, "toolchains", "bun", version, bunCachePlatform(platform) });
     const binary = try installedBinaryPath(allocator, root, .bun);
     if (try installedTargetBunState(init.io, allocator, root, version, target) == .valid) {
         return leaseManagedResolutionUnderGraph(init.io, allocator, home, .{
@@ -194,7 +194,7 @@ pub fn resolveManagedBunForTargetUnderGraph(
     const state = try installedTargetBunState(init.io, allocator, root, version, target);
     if (state != .valid) {
         if (environmentFlagEnabled(init.environ_map, "DASH_RELEASE_OFFLINE")) return offlineError(state);
-        const filename = try bunArchiveNameFor(allocator, target.arch);
+        const filename = try bunArchiveNameFor(allocator, builtin.os.tag, target.arch);
         const base = try std.fmt.allocPrint(allocator, "https://github.com/oven-sh/bun/releases/download/bun-v{s}", .{version});
         const checksums = try release_store.fetchBytes(init, allocator, try std.mem.concat(allocator, u8, &.{ base, "/SHASUMS256.txt" }), 1024 * 1024);
         defer allocator.free(checksums);
@@ -840,21 +840,27 @@ fn archiveFor(allocator: std.mem.Allocator, kind: Kind, version: []const u8, opt
 }
 
 fn bunArchiveName(allocator: std.mem.Allocator) ![]const u8 {
-    return bunArchiveNameFor(allocator, builtin.cpu.arch);
+    return bunArchiveNameFor(allocator, builtin.os.tag, builtin.cpu.arch);
 }
 
-fn bunArchiveNameFor(allocator: std.mem.Allocator, target_arch: std.Target.Cpu.Arch) ![]const u8 {
-    // Windows uses the baseline build: the binary ships inside end-user app
-    // bundles, and the non-baseline build requires AVX2.
-    if (builtin.os.tag == .windows) {
-        return allocator.dupe(u8, if (target_arch == .aarch64) "bun-windows-aarch64.zip" else "bun-windows-x64-baseline.zip");
-    }
-    const os = switch (builtin.os.tag) {
+// A managed Bun can be packaged for a different machine with the same
+// architecture. Never reuse an older Linux cache containing an AVX2 binary.
+fn bunCachePlatform(platform: []const u8) []const u8 {
+    return if (std.mem.eql(u8, platform, "linux-x64")) "linux-x64-baseline" else platform;
+}
+
+fn bunArchiveNameFor(allocator: std.mem.Allocator, target_os: std.Target.Os.Tag, target_arch: std.Target.Cpu.Arch) ![]const u8 {
+    const os = switch (target_os) {
         .macos => "darwin",
         .linux => "linux",
+        .windows => "windows",
         else => return error.UnsupportedToolchainPlatform,
     };
-    const arch = if (target_arch == .aarch64) "aarch64" else "x64";
+    const arch = switch (target_arch) {
+        .aarch64 => "aarch64",
+        .x86_64 => if (target_os == .macos) "x64" else "x64-baseline",
+        else => return error.UnsupportedToolchainPlatform,
+    };
     return std.fmt.allocPrint(allocator, "bun-{s}-{s}.zip", .{ os, arch });
 }
 
@@ -1143,7 +1149,7 @@ fn toolchainRoot(
         "toolchains",
         kind.name(),
         version,
-        try platformKey(),
+        if (kind == .bun) bunCachePlatform(try platformKey()) else try platformKey(),
     });
 }
 
@@ -1196,11 +1202,20 @@ test "bun archives resolve from upstream oven-sh releases" {
         "https://github.com/oven-sh/bun/releases/download/bun-v1.4.0/bun-",
     ));
     try std.testing.expect(std.mem.endsWith(u8, archive.filename, ".zip"));
-    if (builtin.os.tag == .windows) {
-        try std.testing.expectEqualStrings(if (builtin.cpu.arch == .aarch64) "bun-windows-aarch64.zip" else "bun-windows-x64-baseline.zip", archive.filename);
-    } else {
-        try std.testing.expect(std.mem.indexOf(u8, archive.filename, "baseline") == null);
-    }
+    try std.testing.expectEqual(builtin.os.tag != .macos and builtin.cpu.arch == .x86_64, std.mem.indexOf(u8, archive.filename, "baseline") != null);
+}
+
+test "managed and packaged Linux and Windows x64 Bun use baseline archives" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try std.testing.expectEqualStrings("bun-linux-x64-baseline.zip", try bunArchiveNameFor(allocator, .linux, .x86_64));
+    try std.testing.expectEqualStrings("bun-windows-x64-baseline.zip", try bunArchiveNameFor(allocator, .windows, .x86_64));
+    try std.testing.expectEqualStrings("bun-darwin-x64.zip", try bunArchiveNameFor(allocator, .macos, .x86_64));
+    try std.testing.expectEqualStrings("bun-linux-aarch64.zip", try bunArchiveNameFor(allocator, .linux, .aarch64));
+    try std.testing.expectEqualStrings("bun-windows-aarch64.zip", try bunArchiveNameFor(allocator, .windows, .aarch64));
+    try std.testing.expectEqualStrings("linux-x64-baseline", bunCachePlatform("linux-x64"));
+    try std.testing.expectEqualStrings("linux-arm64", bunCachePlatform("linux-arm64"));
 }
 
 test "zip archives extract natively without external tools" {
@@ -2064,7 +2079,7 @@ test "bundled Bun target cache works offline without a runnable binary and detec
     try environment.put("DASH_RELEASE_OFFLINE", "1");
     const target = ElectrobunTarget{ .arch = if (builtin.cpu.arch == .aarch64) .x86_64 else .aarch64 };
     const version = "1.4.4";
-    const root = try std.fs.path.join(allocator, &.{ home, "toolchains", "bun", version, try target.platformKey() });
+    const root = try std.fs.path.join(allocator, &.{ home, "toolchains", "bun", version, bunCachePlatform(try target.platformKey()) });
     try std.Io.Dir.cwd().createDirPath(io, root);
     const binary = try installedBinaryPath(allocator, root, .bun);
     var bytes = targetBunTestHeader(builtin.os.tag, target.arch);
