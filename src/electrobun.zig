@@ -1482,6 +1482,18 @@ fn releaseFeedName(root: std.json.Value) !?[]const u8 {
     return value.string;
 }
 
+fn releaseUpdateProxy(root: std.json.Value) !?[]const u8 {
+    const release = getObjectField(root, "release") orelse return null;
+    const value = release.get("updateProxy") orelse return null;
+    if (value != .string or value.string.len > 512) return error.InvalidUpdateProxy;
+    const uri = std.Uri.parse(std.mem.trimEnd(u8, value.string, "/")) catch return error.InvalidUpdateProxy;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or uri.user != null or uri.password != null or uri.query != null or
+        uri.fragment != null or !uri.path.isEmpty() or uri.port == 0) return error.InvalidUpdateProxy;
+    var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+    _ = std.Io.net.HostName.fromUri(uri, &host_buffer) catch return error.InvalidUpdateProxy;
+    return value.string;
+}
+
 fn releasePlatformPrefix(ctx: *const Context, config: CommandContext) ![]const u8 {
     const prefix = try std.fmt.allocPrint(ctx.allocator, "{s}-{s}-{s}", .{
         buildEnvironmentName(config.build_env),
@@ -1670,6 +1682,7 @@ fn headlessInstallerMetadataJson(ctx: *const Context, config: CommandContext) ![
     try object.put(ctx.allocator, "channel", .{ .string = buildEnvironmentName(config.build_env) });
     try object.put(ctx.allocator, "baseUrl", .{ .string = base_url });
     if (try releaseFeedName(config.root)) |feed| try object.put(ctx.allocator, "feedName", .{ .string = feed });
+    if (try releaseUpdateProxy(config.root)) |proxy| try object.put(ctx.allocator, "updateProxy", .{ .string = proxy });
     try object.put(ctx.allocator, "platform", .{ .string = osName() });
     try object.put(ctx.allocator, "arch", .{ .string = ctx.target.archName() });
     try object.put(ctx.allocator, "defaults", settings.get("defaults") orelse .{ .object = .empty });
@@ -2086,6 +2099,7 @@ fn writeVersionMetadata(
     try object.put(ctx.allocator, "channel", .{ .string = buildEnvironmentName(config.build_env) });
     try object.put(ctx.allocator, "baseUrl", .{ .string = try releaseBaseUrl(ctx, config.root) });
     if (try releaseFeedName(config.root)) |feed| try object.put(ctx.allocator, "feedName", .{ .string = feed });
+    if (try releaseUpdateProxy(config.root)) |proxy| try object.put(ctx.allocator, "updateProxy", .{ .string = proxy });
     try object.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
     if (releaseManagedConfig(config.root) != null) try object.put(ctx.allocator, "managed", try managedVersionMetadata(ctx, config.root));
     try object.put(ctx.allocator, "name", .{ .string = try artifactAppFileName(ctx, config) });
@@ -13566,6 +13580,10 @@ test "release artifacts use a legacy manifest replaceable checksum and channel-s
     const variant_config = CommandContext{ .raw_json = "", .root = variant, .build_env = .stable };
     try std.testing.expectEqualStrings(try std.mem.concat(allocator, u8, &.{ stable_prefix, "-feed_Pro_2" }), try releasePlatformPrefix(&ctx, variant_config));
     try std.testing.expectEqualStrings(try releasePlatformPrefix(&ctx, variant_config), try installerPlatformPrefix(&ctx, variant_config));
+    try variant.object.getPtr("release").?.object.put(allocator, "updateProxy", .{ .string = "http://proxy.lan:8080" });
+    try std.testing.expectEqualStrings("http://proxy.lan:8080", (try releaseUpdateProxy(variant)).?);
+    try variant.object.getPtr("release").?.object.put(allocator, "updateProxy", .{ .string = "http://user:secret@proxy.lan" });
+    try std.testing.expectError(error.InvalidUpdateProxy, releaseUpdateProxy(variant));
     try variant.object.getPtr("release").?.object.put(allocator, "feedName", .{ .string = "../other" });
     try std.testing.expectError(error.InvalidReleaseFeedName, releasePlatformPrefix(&ctx, variant_config));
     try std.testing.expect(!pathExists(io, stale_stable_manifest));
