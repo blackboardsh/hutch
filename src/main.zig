@@ -2984,6 +2984,7 @@ pub fn main(init: std.process.Init) !void {
             (std.mem.eql(u8, args[2], "config") or
                 std.mem.eql(u8, args[2], "sync") or
                 std.mem.eql(u8, args[2], "prepare") or
+                std.mem.eql(u8, args[2], "test") or
                 std.mem.eql(u8, args[2], "build") or
                 std.mem.eql(u8, args[2], "run") or
                 std.mem.eql(u8, args[2], "dev"));
