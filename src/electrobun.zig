@@ -1652,10 +1652,10 @@ fn validateHeadlessInstallerBaseUrl(base_url: []const u8) !void {
     const host_name = switch (host) {
         .raw, .percent_encoded => |value| value,
     };
-    const loopback = std.mem.eql(u8, host_name, "127.0.0.1") or std.mem.eql(u8, host_name, "[::1]");
-    const secure = std.ascii.eqlIgnoreCase(uri.scheme, "https");
-    if (host_name.len == 0 or uri.user != null or uri.password != null or uri.query != null or
-        uri.fragment != null or (!secure and !(loopback and std.ascii.eqlIgnoreCase(uri.scheme, "http"))))
+    for (base_url) |byte| if (byte < 0x21 or byte == 0x7f or byte == '\\') return error.InvalidHeadlessInstallerBaseUrl;
+    if (host_name.len == 0 or std.mem.indexOfScalar(u8, host_name, '%') != null or uri.port == 0 or
+        uri.user != null or uri.password != null or uri.query != null or uri.fragment != null or
+        (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")))
         return error.InvalidHeadlessInstallerBaseUrl;
 }
 
@@ -1761,7 +1761,7 @@ test "headless installer metadata preserves app-owned settings and release ident
     try std.testing.expect(metadata.object.get("hash") == null);
 }
 
-test "headless installer configuration is explicit and requires a secure public update URL" {
+test "headless installer configuration requires an explicit HTTP or HTTPS origin without credentials" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1779,10 +1779,10 @@ test "headless installer configuration is explicit and requires a secure public 
     , .{});
     try std.testing.expectError(error.InvalidHeadlessInstallerDefaults, headlessInstallerConfig(array_defaults));
     for ([_][]const u8{
-        "",                                        "http://releases.example.test", "https://secret@releases.example.test", "https://releases.example.test?secret=key",
-        "https://releases.example.test/#fragment", "file:///tmp/releases",         "http://localhost:8000",
+        "",                                        "http://releases.test:0",       "https://secret@releases.example.test", "https://releases.example.test?secret=key",
+        "https://releases.example.test/#fragment", "file:///tmp/releases",         "http://user@localhost:8000",
     }) |url| try std.testing.expectError(error.InvalidHeadlessInstallerBaseUrl, validateHeadlessInstallerBaseUrl(url));
-    for ([_][]const u8{ "https://releases.example.test/app/", "http://127.0.0.1:8000", "http://[::1]:8000" }) |url|
+    for ([_][]const u8{ "https://releases.example.test/app/", "http://releases.example.test", "http://localhost:8000", "http://127.0.0.1:8000", "http://[::1]:8000" }) |url|
         try validateHeadlessInstallerBaseUrl(url);
 }
 
