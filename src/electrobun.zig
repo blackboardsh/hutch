@@ -1474,16 +1474,26 @@ fn removeAsciiSpaces(allocator: std.mem.Allocator, value: []const u8) ![]const u
     return output.toOwnedSlice(allocator);
 }
 
+fn releaseFeedName(root: std.json.Value) !?[]const u8 {
+    const release = getObjectField(root, "release") orelse return null;
+    const value = release.get("feedName") orelse return null;
+    if (value != .string or value.string.len == 0 or value.string.len > 32) return error.InvalidReleaseFeedName;
+    for (value.string) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return error.InvalidReleaseFeedName;
+    return value.string;
+}
+
 fn releasePlatformPrefix(ctx: *const Context, config: CommandContext) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator, "{s}-{s}-{s}", .{
+    const prefix = try std.fmt.allocPrint(ctx.allocator, "{s}-{s}-{s}", .{
         buildEnvironmentName(config.build_env),
         osName(),
         ctx.target.archName(),
     });
+    const feed = try releaseFeedName(config.root) orelse return prefix;
+    return std.mem.concat(ctx.allocator, u8, &.{ prefix, "-feed_", feed });
 }
 
 fn installerPlatformPrefix(ctx: *const Context, config: CommandContext) ![]const u8 {
-    if (config.build_env == .stable) {
+    if (config.build_env == .stable and try releaseFeedName(config.root) == null) {
         return std.fmt.allocPrint(ctx.allocator, "{s}-{s}", .{ osName(), ctx.target.archName() });
     }
     return releasePlatformPrefix(ctx, config);
@@ -1659,6 +1669,7 @@ fn headlessInstallerMetadataJson(ctx: *const Context, config: CommandContext) ![
     try object.put(ctx.allocator, "name", .{ .string = try getAppName(ctx, config.root) });
     try object.put(ctx.allocator, "channel", .{ .string = buildEnvironmentName(config.build_env) });
     try object.put(ctx.allocator, "baseUrl", .{ .string = base_url });
+    if (try releaseFeedName(config.root)) |feed| try object.put(ctx.allocator, "feedName", .{ .string = feed });
     try object.put(ctx.allocator, "platform", .{ .string = osName() });
     try object.put(ctx.allocator, "arch", .{ .string = ctx.target.archName() });
     try object.put(ctx.allocator, "defaults", settings.get("defaults") orelse .{ .object = .empty });
@@ -2074,6 +2085,7 @@ fn writeVersionMetadata(
     try object.put(ctx.allocator, "hash", .{ .string = hash });
     try object.put(ctx.allocator, "channel", .{ .string = buildEnvironmentName(config.build_env) });
     try object.put(ctx.allocator, "baseUrl", .{ .string = try releaseBaseUrl(ctx, config.root) });
+    if (try releaseFeedName(config.root)) |feed| try object.put(ctx.allocator, "feedName", .{ .string = feed });
     try object.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
     if (releaseManagedConfig(config.root) != null) try object.put(ctx.allocator, "managed", try managedVersionMetadata(ctx, config.root));
     try object.put(ctx.allocator, "name", .{ .string = try artifactAppFileName(ctx, config) });
@@ -13538,6 +13550,14 @@ test "release artifacts use a legacy manifest replaceable checksum and channel-s
         try std.mem.concat(allocator, u8, &.{ installer_prefix, "-MigrationApp-Setup.zip" }),
     };
     try Flat.expect(artifact_root, &stable_files);
+    const variant = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
+        \\{"release":{"feedName":"Pro_2"}}
+    , .{});
+    const variant_config = CommandContext{ .raw_json = "", .root = variant, .build_env = .stable };
+    try std.testing.expectEqualStrings(try std.mem.concat(allocator, u8, &.{ stable_prefix, "-feed_Pro_2" }), try releasePlatformPrefix(&ctx, variant_config));
+    try std.testing.expectEqualStrings(try releasePlatformPrefix(&ctx, variant_config), try installerPlatformPrefix(&ctx, variant_config));
+    try variant.object.getPtr("release").?.object.put(allocator, "feedName", .{ .string = "../other" });
+    try std.testing.expectError(error.InvalidReleaseFeedName, releasePlatformPrefix(&ctx, variant_config));
     try std.testing.expect(!pathExists(io, stale_stable_manifest));
 
     const stable_update_path = try std.fs.path.join(
