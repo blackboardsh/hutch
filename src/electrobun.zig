@@ -6,6 +6,7 @@ const managed_store = @import("managed_store.zig");
 const store_locks = @import("store_locks.zig");
 const version_selector = @import("version_selector.zig");
 const electrobun_artifacts = @import("electrobun_artifacts.zig");
+const dmg_layout = @import("dmg_layout.zig");
 const electrobun_devkit = @import("electrobun_devkit.zig");
 const sidecars = @import("electrobun_sidecars.zig");
 const launch_associations = @import("electrobun_launch_associations.zig");
@@ -3992,6 +3993,14 @@ fn createDmg(ctx: *const Context, config: CommandContext, bundle: AppBundlePaths
     );
 
     const volume_name = try dmgVolumeName(ctx, config);
+    if (platformBuildObject(config.root)) |mac| {
+        if (mac.get("dmg")) |layout| {
+            dmg_layout.stage(ctx.allocator, ctx.io, layout, ctx.project_root, staging, volume_name, std.fs.path.basename(staged_app)) catch |err| {
+                ctx.writeStderr("hutch electrobun: check build.mac.dmg icon positions and background (PNG or JPEG at 1x or 2x the window dimensions): {s}\n", .{@errorName(err)});
+                return err;
+            };
+        }
+    }
     std.Io.Dir.cwd().deleteFile(ctx.io, output_path) catch {};
     if (!std.mem.eql(u8, creation_path, output_path)) {
         std.Io.Dir.cwd().deleteFile(ctx.io, creation_path) catch {};
@@ -4082,6 +4091,10 @@ const DmgCreationTestCommand = struct {
         try self.delays.append(ctx.allocator, milliseconds);
     }
 };
+
+test {
+    _ = dmg_layout;
+}
 
 test "dmg creation retries transient busy failures and stops immediately on success" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
