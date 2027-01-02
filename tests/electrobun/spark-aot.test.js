@@ -109,7 +109,6 @@ test(
         writeFixtureFile(join(core, file), "#!/bin/sh\n# " + file + "\n");
         chmodSync(join(core, file), 0o755);
       };
-      if (!mac) stub("launcher");
       // The portable test executes the launcher to verify the copied mode.
       if (!mac) stub("launcher");
       stub("hop");
@@ -252,6 +251,15 @@ test(
       stub("spark-compact");
       stub("spark-compact-fast");
       writeFixtureFile(join(project, "view.html"), "<gpuview/>");
+      // The same source has a configured update feed. Only the installed
+      // distribution needs the full host's managed update services.
+      success(buildApp("releaseSmall", true, true, { ...managed, packageTarget: "portable" }));
+      assert.deepEqual(readFileSync(join(executables, "spark")), readFileSync(join(core, "spark-compact")));
+      for (const file of [host.core, host.native, host.asar, "bspatch", "zig-zstd"])
+        assert.equal(existsSync(join(executables, file)), false, file);
+      for (const file of ["uninstall", "preload-full.js", "preload-sandboxed.js"])
+        assert.equal(existsSync(join(resources, file)), false, file);
+      assert.equal(JSON.parse(readFileSync(join(resources, "version.json"), "utf8")).updateAuthority, "none");
       const managedScene = buildApp("releaseSmall", true, true, managed);
       success(managedScene);
       assert.match(managedScene.stderr, /managed release updates/);

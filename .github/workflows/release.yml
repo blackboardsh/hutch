@@ -202,6 +202,7 @@ jobs:
           node --test --test-concurrency=1 scripts/stdio-redirection.test.js tests/bun-script-runner.test.mjs tests/package-manager-selected-runtime.test.mjs tests/electrobun/helper-runtime.test.js
           node --test --test-concurrency=1 \
             tests/electrobun/build-lifecycle-lock.test.js \
+            tests/electrobun/spark-aot.test.js \
             tests/electrobun/native-zig-cache.test.js \
             tests/electrobun/cross-architecture-build.test.js \
             tests/electrobun/decorator-bundle.test.js \
