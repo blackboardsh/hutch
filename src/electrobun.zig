@@ -806,6 +806,10 @@ fn loadConfig(ctx: *const Context, build_env: BuildEnvironment) !CommandContext 
         ctx.writeStderr("hutch electrobun: build.bun.aot must be a boolean. Enable it only for a Bun main process without external packages.\n", .{});
         return err;
     };
+    _ = sparkTreeshakeEnabled(parsed) catch |err| {
+        ctx.writeStderr("hutch electrobun: build.spark.treeshake must be a boolean. Enable it only for a Spark main process.\n", .{});
+        return err;
+    };
 
     if (main_process == .spark or main_process == .hop) {
         _ = sparkOptimization(parsed, main_process) catch |err| {
@@ -1310,7 +1314,7 @@ fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
     if (config.build_env == .dev) {
         if (builtin.os.tag == .linux and flatpakEnabled(config.root)) {
             const bundle = try appBundlePaths(ctx, config);
-            const payload_path = try stageFlatpakPayload(ctx, bundle);
+            const payload_path = try stageFlatpakPayload(ctx, bundle, try getPlatformPaths(ctx, config.root));
             defer deleteTreeWithin(ctx, bundle.build_root, payload_path) catch {};
             try writeFlatpakOutput(ctx, config, payload_path, .{});
         }
@@ -1530,7 +1534,7 @@ fn prepareRelease(ctx: *const Context, config: CommandContext) !ReleaseState {
     const hash = try releaseBundleHash(ctx, config, bundle.bundle_root, app_file_name);
     try writeVersionMetadata(ctx, config, bundle, hash);
     const flatpak_payload_path = if (builtin.os.tag == .linux and flatpakEnabled(config.root))
-        try stageFlatpakPayload(ctx, bundle)
+        try stageFlatpakPayload(ctx, bundle, platform_paths)
     else
         null;
 
@@ -4379,11 +4383,37 @@ fn flatpakArchitectureName() ![]const u8 {
     };
 }
 
-fn stageFlatpakPayload(ctx: *const Context, bundle: AppBundlePaths) ![]const u8 {
+fn stageFlatpakPayload(ctx: *const Context, bundle: AppBundlePaths, paths: PlatformPaths) ![]const u8 {
     const payload_path = try std.fs.path.join(ctx.allocator, &.{ bundle.build_root, ".flatpak-payload" });
+    if (projectPathsEqual(payload_path, bundle.bundle_root)) return error.UnsafeOutputPath;
     try recreateDirWithin(ctx, bundle.build_root, payload_path);
     try copyPath(ctx, bundle.exec_dir, try std.fs.path.join(ctx.allocator, &.{ payload_path, "bin" }));
     try copyPath(ctx, bundle.resources_dir, try std.fs.path.join(ctx.allocator, &.{ payload_path, "Resources" }));
+
+    // postBuild can replace even the top-level helpers. Only discard untouched
+    // devkit copies in Flatpak staging, never anything in the installer tree.
+    const tools = [_]struct { path: []const u8, devkit: []const u8 }{
+        .{ .path = "bin/bspatch", .devkit = paths.bspatch },
+        .{ .path = "bin/zig-zstd", .devkit = paths.zig_zstd },
+        .{ .path = "Resources/" ++ bundled_uninstall_manager_file_name, .devkit = paths.extractor },
+    };
+    const cwd = std.Io.Dir.cwd();
+    for (tools) |tool| {
+        const staged = try safeOutputJoin(ctx, payload_path, tool.path);
+        const stat = cwd.statFile(ctx.io, staged, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (stat.kind != .file) continue;
+        const source = cwd.statFile(ctx.io, tool.devkit, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (source.kind != .file or source.size != stat.size) continue;
+        const original = try releaseTarIntegrity(ctx.io, tool.devkit);
+        const candidate = try releaseTarIntegrity(ctx.io, staged);
+        if (std.mem.eql(u8, &original.sha256, &candidate.sha256)) try cwd.deleteFile(ctx.io, staged);
+    }
     return payload_path;
 }
 
@@ -4411,10 +4441,13 @@ fn annotateFlatpakPayloadMetadata(ctx: *const Context, payload_path: []const u8)
         if (parsed != .object) return error.InvalidFlatpakPayloadMetadata;
         if (file.clear_base_url) {
             try parsed.object.put(ctx.allocator, "baseUrl", .{ .string = "" });
+            _ = parsed.object.swapRemove("feedName");
+            _ = parsed.object.swapRemove("updateProxy");
         }
-        if (parsed.object.swapRemove("managedUpdateControls") and !file.clear_base_url) {
-            _ = parsed.object.swapRemove("managed");
-        }
+        _ = parsed.object.swapRemove("managedUpdateControls");
+        _ = parsed.object.swapRemove("managed");
+        try parsed.object.put(ctx.allocator, "updateAuthority", .{ .string = "external" });
+        try parsed.object.put(ctx.allocator, "packageTarget", .{ .string = "flatpak" });
         try parsed.object.put(ctx.allocator, "packaging", .{ .string = "flatpak" });
         try parsed.object.put(ctx.allocator, "selfExtraction", .{ .bool = false });
         try parsed.object.put(ctx.allocator, "electrobunUpdater", .{ .string = "unsupported" });
@@ -7352,6 +7385,171 @@ fn sparkRunner(thunder: bool, optimize: SparkOptimization) []const u8 {
     };
 }
 
+fn sparkTreeshakeEnabled(root: std.json.Value) !bool {
+    const build = getObjectField(root, "build") orelse return false;
+    const spark = getObjectFieldFromObject(build, "spark") orelse return false;
+    const setting = spark.get("treeshake") orelse return false;
+    if (setting != .bool) return error.InvalidSparkTreeshake;
+    if (setting.bool and try getMainProcess(root) != .spark) return error.TreeshakeRequiresSpark;
+    return setting.bool;
+}
+
+// Only the scene runner drops desktop services. The UI runner keeps them.
+fn sparkSceneConflict(config: CommandContext) !?[]const u8 {
+    const root = config.root;
+    const build = getObjectField(root, "build") orelse return error.InvalidConfig;
+    if (config.helpers.len != 0) return "sidecars";
+    if (getObjectField(root, "insights") != null) return "Insights";
+    // Template opt-in alone cannot activate sparkManagedUpdateIdentity.
+    // Preserve the full host whenever an actual release is configured.
+    if (releaseManagedConfig(root) != null) return "managed release updates";
+    if (getObjectField(root, "release")) |release| {
+        const base_url = getStringFieldFromObject(release, "baseUrl") orelse "";
+        if (base_url.len != 0 or release.contains("feedName") or release.contains("updateProxy")) return "release updates";
+    }
+    if (bundleUsesCef(root) or bundleUsesWgpu(root) or getBoolFieldFromObject(build, "useAsar")) return "CEF, WGPU or ASAR";
+    if (getObjectFieldFromObject(build, "views")) |views| {
+        if (views.count() > 0) return "bundled webviews";
+    }
+    if (platformBuildObject(root)) |platform| {
+        if (getBoolFieldFromObject(platform, "portableUpdateTools")) return "portable update tools";
+    }
+    if (getObjectField(root, "app")) |app| {
+        if (app.contains("urlSchemes") or app.contains("fileAssociations")) return "launch associations";
+    }
+    return null;
+}
+
+const SparkRunnerChoice = struct { path: []const u8, compact: bool };
+
+fn fullSparkFallback(ctx: *const Context, reason: []const u8) ?SparkRunnerChoice {
+    ctx.writeStderr("hutch electrobun: Spark treeshake using the full runtime ({s})\n", .{reason});
+    return null;
+}
+
+// The selected devkit owns the ABI and validates this exact guest and view.
+// Exit 0 selects the compact scene host, 3 selects the UI host, 2 requests
+// the full host. Any other exit is an analysis failure.
+fn selectSparkRunner(
+    ctx: *const Context,
+    config: CommandContext,
+    devkit: []const u8,
+    optimize: SparkOptimization,
+    module: []const u8,
+    resources: []const u8,
+) !?SparkRunnerChoice {
+    // Explicit bundleThunder: false already selects hop-ui and validates the view.
+    if (!try sparkTreeshakeEnabled(config.root) or !try hopThunderEnabled(config.root)) return null;
+    const helper = try std.fs.path.join(ctx.allocator, &.{ devkit, "spark-treeshake.mjs" });
+    if (!pathExists(ctx.io, helper)) return fullSparkFallback(ctx, "devkit lacks Spark treeshake support");
+    const runtime = try resolveHelperRuntime(ctx);
+    defer runtime.close(ctx.io);
+    const result = try std.process.run(ctx.allocator, ctx.io, .{
+        .argv = &.{ runtime.executable, helper, module, resources },
+        .cwd = .{ .path = ctx.project_root },
+        .environ_map = ctx.environ_map,
+        .create_no_window = true,
+    });
+    defer ctx.allocator.free(result.stdout);
+    defer ctx.allocator.free(result.stderr);
+    switch (termExitCode(result.term)) {
+        0, 3 => |code| {
+            const compact = code == 0;
+            if (compact) {
+                if (try sparkSceneConflict(config)) |reason| return fullSparkFallback(ctx, reason);
+            }
+            const name = if (!compact)
+                sparkRunner(false, optimize)
+            else if (optimize == .releaseFast)
+                executableFileName("spark-compact-fast")
+            else
+                executableFileName("spark-compact");
+            const runner = try std.fs.path.join(ctx.allocator, &.{ devkit, name });
+            if (!pathExists(ctx.io, runner)) return fullSparkFallback(ctx, "devkit lacks the selected Spark runner");
+            ctx.writeStdout("Spark treeshake: {s}\n", .{name});
+            return .{ .path = runner, .compact = compact };
+        },
+        2 => {
+            const reason = std.mem.trim(u8, if (result.stderr.len > 0) result.stderr else result.stdout, " \t\r\n");
+            return fullSparkFallback(ctx, if (reason.len != 0) reason else "incompatible Spark guest or resources");
+        },
+        else => {
+            ctx.writeStderr("hutch electrobun: Spark treeshake analysis failed\n{s}{s}", .{ result.stdout, result.stderr });
+            return error.SparkTreeshakeAnalysisFailed;
+        },
+    }
+}
+
+test "Spark treeshake is an explicit main-process option independent of AOT" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = struct {
+        fn parse(allocator: std.mem.Allocator, text: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{});
+        }
+    }.parse;
+    try std.testing.expect(!try sparkTreeshakeEnabled(try parse(a,
+        \\{"build":{"spark":{"optimize":"releaseFast"}}}
+    )));
+    try std.testing.expect(!try sparkTreeshakeEnabled(try parse(a,
+        \\{"build":{"spark":{"treeshake":false}}}
+    )));
+    try std.testing.expectError(error.InvalidSparkTreeshake, sparkTreeshakeEnabled(try parse(a,
+        \\{"build":{"spark":{"treeshake":"true"}}}
+    )));
+    try std.testing.expectError(error.TreeshakeRequiresSpark, sparkTreeshakeEnabled(try parse(a,
+        \\{"build":{"mainProcess":"rust","spark":{"treeshake":true}}}
+    )));
+    const Case = struct { json: []const u8, compact: bool = false };
+    for ([_]Case{
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true},"views":{}},"release":{"baseUrl":""}}
+        , .compact = true },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true,"optimize":"releaseFast"}}}
+        , .compact = true },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true,"managedUpdateControls":true}}}
+        , .compact = true },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true,"managedUpdateControls":true}},"release":{"managed":{"appId":"app_test"}}}
+        },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true}},"release":{"feedName":"beta"}}
+        },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true}},"release":{"updateProxy":"http://127.0.0.1:8080"}}
+        },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true}},"insights":{"appId":"test"}}
+        },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true}},"release":{"managed":{"appId":"test"}}}
+        },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true}},"release":{"baseUrl":"https://example.test"}}
+        },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true},"views":{"index":{"entrypoint":"index.html"}}}}
+        },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true}},"app":{"urlSchemes":["demo"]}}
+        },
+        .{ .json =
+        \\{"build":{"spark":{"treeshake":true},"mac":{"bundleCEF":true},"win":{"bundleCEF":true},"linux":{"bundleCEF":true}}}
+        },
+    }) |case| {
+        const config = CommandContext{ .root = try parse(a, case.json), .raw_json = case.json, .build_env = .dev };
+        try std.testing.expect(try sparkTreeshakeEnabled(config.root));
+        try std.testing.expectEqual(case.compact, try sparkSceneConflict(config) == null);
+        var sidecar = config;
+        const helpers: [1]sidecars.Plan = undefined;
+        sidecar.helpers = &helpers;
+        try std.testing.expectEqualStrings("sidecars", (try sparkSceneConflict(sidecar)).?);
+    }
+}
+
 fn sparkGuestLibrary(os: std.Target.Os.Tag) ![]const u8 {
     return switch (os) {
         .macos => "spark-guest.dylib",
@@ -7411,16 +7609,22 @@ fn compileSparkNative(ctx: *const Context, root: std.json.Value, paths: Platform
     }
 }
 
-fn packageHop(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, bundle: AppBundlePaths) !void {
+fn packageHop(ctx: *const Context, config: CommandContext, paths: PlatformPaths, bundle: AppBundlePaths) !bool {
+    const root = config.root;
     const devkit = dirnameOrSelf(paths.launcher);
     const thunder = try hopThunderEnabled(root);
     const process = try getMainProcess(root);
-    const tools = try sparkCompilerPaths(ctx, root, paths, try sparkOptimization(root, process));
+    const optimize = try sparkOptimization(root, process);
+    const tools = try sparkCompilerPaths(ctx, root, paths, optimize);
     const source = try resolveMainEntrypoint(ctx, root, process);
     const module = try compileHop(ctx, devkit, source, null);
     const wasm = try readHopModule(ctx, module);
     defer ctx.allocator.free(wasm);
-    try copyPath(ctx, tools.runner, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, if (process == .spark) executableFileName("spark") else executableFileName("hop") }));
+    const build = getObjectField(root, "build") orelse return error.InvalidConfig;
+    const view = if (getObjectFieldFromObject(build, mainProcessName(process))) |hop| getStringFieldFromObject(hop, "view") else null;
+    try copySparkResources(ctx, source, view, thunder, bundle.resources_dir);
+    const selected = try selectSparkRunner(ctx, config, devkit, optimize, module, bundle.resources_dir);
+    try copyPath(ctx, if (selected) |runner| runner.path else tools.runner, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, if (process == .spark) executableFileName("spark") else executableFileName("hop") }));
     if (tools.aot) |compiler| {
         try compileSparkNative(ctx, root, paths, compiler, module, bundle.exec_dir);
     } else {
@@ -7428,9 +7632,7 @@ fn packageHop(ctx: *const Context, root: std.json.Value, paths: PlatformPaths, b
         try ensureOutputTargetWithin(ctx, bundle.resources_dir, output);
         try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = output, .data = wasm });
     }
-    const build = getObjectField(root, "build") orelse return error.InvalidConfig;
-    const view = if (getObjectFieldFromObject(build, mainProcessName(process))) |hop| getStringFieldFromObject(hop, "view") else null;
-    try copySparkResources(ctx, source, view, thunder, bundle.resources_dir);
+    return selected != null and selected.?.compact;
 }
 
 fn copySparkResources(ctx: *const Context, source: []const u8, view: ?[]const u8, thunder: bool, resources_dir: []const u8) !void {
@@ -7531,12 +7733,22 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
 
     try launch_associations.write(ctx.allocator, ctx.io, builtin.os.tag, config.root, bundle.resources_dir);
     const external = if (config.build_env == .dev) null else try packageTarget(config.root, builtin.os.tag);
-    if (external == null) try copyBundledUninstallManager(ctx, bundle, platform_paths);
+    // Stage the actual guest first so watch builds can promote or demote
+    // the host on any edit, without compiling the same source twice.
+    const compact = switch (main_process) {
+        .spark, .hop => try packageHop(ctx, config, platform_paths, bundle),
+        else => false,
+    };
+    // The dev channel never bootstraps an installed uninstaller or applies
+    // updates. Retain the install manager for every direct distribution,
+    // even when its update authority is external or disabled.
+    const trim_dev = config.build_env == .dev and try sparkTreeshakeEnabled(config.root);
+    if (external == null and !trim_dev) try copyBundledUninstallManager(ctx, bundle, platform_paths);
     const include_tools = if (external == .portable) blk: {
         const setting = platformBuildObject(config.root).?.get("portableUpdateTools") orelse break :blk false;
         if (setting != .bool) return error.InvalidPortableUpdateTools;
         break :blk setting.bool;
-    } else external == null;
+    } else external == null and !trim_dev and std.mem.eql(u8, try releaseUpdateAuthority(config.root), "direct");
     try copyPath(ctx, platform_paths.launcher, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, launcherFileName() }));
     if (main_process == .bun and !bun_aot) {
         try copyBundledBun(ctx, config.root, platform_paths, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, bunBinaryFileName() }));
@@ -7546,19 +7758,21 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
         defer if (bundled.lease) |lease| lease.close(ctx.io);
         try copyPath(ctx, bundled.executable, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, cottontailBinaryFileName() }));
     }
-    try copyPath(ctx, platform_paths.core_lib, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.core_lib) }));
-    const native_wrapper_source = selectNativeWrapperPath(
-        bundleUsesCef(config.root),
-        platform_paths.native_wrapper,
-        platform_paths.native_wrapper_cef,
-    );
-    try copyPath(ctx, native_wrapper_source, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.native_wrapper) }));
-    try copyPath(ctx, platform_paths.libasar, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.libasar) }));
-    if (include_tools and pathExists(ctx.io, platform_paths.bspatch)) {
-        try copyPath(ctx, platform_paths.bspatch, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.bspatch) }));
-    }
-    if (include_tools and pathExists(ctx.io, platform_paths.zig_zstd)) {
-        try copyPath(ctx, platform_paths.zig_zstd, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.zig_zstd) }));
+    if (!compact) {
+        try copyPath(ctx, platform_paths.core_lib, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.core_lib) }));
+        const native_wrapper_source = selectNativeWrapperPath(
+            bundleUsesCef(config.root),
+            platform_paths.native_wrapper,
+            platform_paths.native_wrapper_cef,
+        );
+        try copyPath(ctx, native_wrapper_source, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.native_wrapper) }));
+        try copyPath(ctx, platform_paths.libasar, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.libasar) }));
+        if (include_tools and pathExists(ctx.io, platform_paths.bspatch)) {
+            try copyPath(ctx, platform_paths.bspatch, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.bspatch) }));
+        }
+        if (include_tools and pathExists(ctx.io, platform_paths.zig_zstd)) {
+            try copyPath(ctx, platform_paths.zig_zstd, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.zig_zstd) }));
+        }
     }
 
     if (main_process == .bun) {
@@ -7567,7 +7781,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     if (main_process == .cottontail) {
         try buildCottontailLauncherScript(ctx, bundle);
     }
-    try copyBundledPreloadScripts(ctx, bundle, platform_paths);
+    if (!compact) try copyBundledPreloadScripts(ctx, bundle, platform_paths);
 
     if (main_process != .spark and main_process != .hop and bundleUsesWgpu(config.root) and pathExists(ctx.io, platform_paths.wgpu_lib)) {
         try copyPath(ctx, platform_paths.wgpu_lib, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, std.fs.path.basename(platform_paths.wgpu_lib) }));
@@ -7590,7 +7804,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
             const main_output = try std.fs.path.join(ctx.allocator, &.{ bun_dir, "index.js" });
             try buildMainEntrypoint(ctx, config, platform_paths, .bun, main_source, main_output);
         },
-        .spark, .hop => try packageHop(ctx, config.root, platform_paths, bundle),
+        .spark, .hop => {}, // staged before shared runtime selection
         .zig => {
             const main_binary = try buildZigMainExecutable(ctx, config, platform_paths, bundle);
             try copyPath(ctx, main_binary, try std.fs.path.join(ctx.allocator, &.{ bundle.exec_dir, executableFileName("main") }));
@@ -14854,6 +15068,60 @@ test "Flatpak desktop entry uses exported launcher and icon names" {
     try std.testing.expect(std.mem.indexOf(u8, without_icon, "Icon=") == null);
 }
 
+test "Flatpak staging strips only unmodified devkit tools and preserves the installer" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const ctx = Context{ .init = undefined, .io = t.io, .allocator = a, .environ_map = &env, .self_exe_path = "", .project_root = root };
+    const bundle = AppBundlePaths{
+        .build_root = try std.fs.path.join(a, &.{ root, "build" }),
+        .bundle_root = try std.fs.path.join(a, &.{ root, "build/App" }),
+        .exec_dir = try std.fs.path.join(a, &.{ root, "build/App/bin" }),
+        .resources_dir = try std.fs.path.join(a, &.{ root, "build/App/Resources" }),
+        .app_code_dir = try std.fs.path.join(a, &.{ root, "build/App/Resources/app" }),
+        .frameworks_dir = null,
+    };
+    var paths: PlatformPaths = undefined;
+    paths.bspatch = try std.fs.path.join(a, &.{ root, "kit/bspatch" });
+    paths.zig_zstd = try std.fs.path.join(a, &.{ root, "kit/zig-zstd" });
+    paths.extractor = try std.fs.path.join(a, &.{ root, "kit/extractor" });
+    try tmp.dir.createDirPath(t.io, "kit");
+    try tmp.dir.createDirPath(t.io, "build/App/bin");
+    try tmp.dir.createDirPath(t.io, "build/App/Resources/app");
+    for ([_][]const u8{ "kit/bspatch", "kit/zig-zstd", "kit/extractor" }) |tool| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = tool, .data = "TOOL" });
+    }
+    try copyPath(&ctx, paths.bspatch, try std.fs.path.join(a, &.{ bundle.exec_dir, "bspatch" }));
+    try copyPath(&ctx, paths.zig_zstd, try std.fs.path.join(a, &.{ bundle.exec_dir, "zig-zstd" }));
+    try copyBundledUninstallManager(&ctx, bundle, paths);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "build/App/Resources/app/uninstall", .data = "TOOL" });
+    const staged = try stageFlatpakPayload(&ctx, bundle, paths);
+    for ([_][]const u8{ "bin/bspatch", "bin/zig-zstd", "Resources/uninstall" }) |tool| {
+        try t.expect(!pathExists(t.io, try std.fs.path.join(a, &.{ staged, tool })));
+        try t.expect(pathExists(t.io, try std.fs.path.join(a, &.{ bundle.bundle_root, tool })));
+    }
+    try t.expect(pathExists(t.io, try std.fs.path.join(a, &.{ staged, "Resources/app/uninstall" })));
+
+    // A postBuild hook may remove a helper, supply a same-size replacement,
+    // or use its name for a directory of application data.
+    try tmp.dir.deleteFile(t.io, "build/App/bin/bspatch");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "build/App/bin/zig-zstd", .data = "USER" });
+    try tmp.dir.deleteFile(t.io, "build/App/Resources/uninstall");
+    try tmp.dir.createDirPath(t.io, "build/App/Resources/uninstall");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "build/App/Resources/uninstall/user", .data = "USER" });
+    _ = try stageFlatpakPayload(&ctx, bundle, paths);
+    for ([_][]const u8{ "bin/zig-zstd", "Resources/uninstall/user" }) |file| {
+        const path = try std.fs.path.join(a, &.{ staged, file });
+        try t.expectEqualStrings("USER", try std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .limited(16)));
+    }
+}
+
 test "opt-in Flatpak output stages expanded payload and disables release metadata updates" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -14877,11 +15145,11 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try std.fs.path.join(allocator, &.{ staged_payload, "Resources", "version.json" }),
-        .data = "{\"baseUrl\":\"https://updates.example.test\",\"channel\":\"canary\"}",
+        .data = "{\"baseUrl\":\"https://updates.example.test\",\"channel\":\"canary\",\"updateAuthority\":\"direct\",\"managed\":{\"appId\":\"app_test\"},\"feedName\":\"hello\",\"updateProxy\":\"http://localhost\"}",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try std.fs.path.join(allocator, &.{ staged_payload, "Resources", "build.json" }),
-        .data = "{\"mainProcess\":\"spark\",\"managedUpdateControls\":true,\"managed\":{\"appId\":\"app_test\",\"apiUrl\":\"https://api.electrobun.dev/v1/electrobun\"}}",
+        .data = "{\"mainProcess\":\"spark\",\"managedUpdateControls\":true,\"managed\":{\"appId\":\"app_test\",\"apiUrl\":\"https://api.electrobun.dev/v1/electrobun\"},\"insights\":{\"appId\":\"app_test\"}}",
     });
 
     const config_json =
@@ -14950,6 +15218,9 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
     const build = try std.json.parseFromSliceLeaky(std.json.Value, allocator, build_bytes, .{});
     try std.testing.expect(build.object.get("managedUpdateControls") == null);
     try std.testing.expect(build.object.get("managed") == null);
+    try std.testing.expect(build.object.contains("insights"));
+    try std.testing.expectEqualStrings("external", getStringField(build, "updateAuthority").?);
+    try std.testing.expectEqualStrings("flatpak", getStringField(build, "packageTarget").?);
 
     const version_bytes = try std.Io.Dir.cwd().readFileAlloc(
         io,
@@ -14959,6 +15230,11 @@ test "opt-in Flatpak output stages expanded payload and disables release metadat
     );
     const version = try std.json.parseFromSliceLeaky(std.json.Value, allocator, version_bytes, .{});
     try std.testing.expectEqualStrings("", getStringField(version, "baseUrl").?);
+    try std.testing.expectEqualStrings("external", getStringField(version, "updateAuthority").?);
+    try std.testing.expectEqualStrings("flatpak", getStringField(version, "packageTarget").?);
+    try std.testing.expect(!version.object.contains("managed"));
+    try std.testing.expect(!version.object.contains("feedName"));
+    try std.testing.expect(!version.object.contains("updateProxy"));
     try std.testing.expectEqualStrings("flatpak", getStringField(version, "packaging").?);
     try std.testing.expect(!version.object.get("selfExtraction").?.bool);
     try std.testing.expectEqualStrings("unsupported", getStringField(version, "electrobunUpdater").?);

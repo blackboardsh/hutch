@@ -381,6 +381,19 @@ compiler downloads a pinned WABT archive on first use. Prepopulate its cache
 or set `SPARK_WABT_ARCHIVE` to a verified local archive for offline builds.
 If compilation fails, Hutch stops without falling back to the interpreter.
 
+Set `build.spark.treeshake: true` to let Hutch choose a smaller prebuilt
+native host. With either optimization mode, Hutch checks the compiled
+Wasm and staged view on each build, including watch rebuilds. Eligible
+apps without Thunder scenes use the UI host and keep services such as
+Insights and managed updates. Simple single-window Thunder scenes can
+use a compact host if they need no webviews, sidecars or update services.
+Templates with `managedUpdateControls: true` remain eligible until you
+configure a managed release or update feed.
+Hutch keeps the full runtime and prints the reason if neither host fits
+or the devkit lacks the selected host. The launcher stays in the bundle,
+and installed builds retain the uninstall manager. The option defaults to
+false. Explicit `bundleThunder: false` continues to select the UI host directly.
+
 Spark, Zig, Bun, and pinned Cottontail applications can build for either
 architecture on the host operating system.
 
@@ -468,8 +481,11 @@ developers and early adopters can enroll an installation in the prerelease group
 Omit `release.managed` to keep using any static artifact host through
 `release.baseUrl`, with the existing artifact layout and updater behavior.
 Insights is independent of the updater.
-Future externally distributed builds can set `release.updateAuthority` to
-`"external"` or `"none"` to disable direct update downloads while retaining Insights.
+Set `release.updateAuthority` to `"external"` or `"none"` to disable direct
+updates and omit the bundled patch and compression tools while retaining
+Insights. Direct installers still include their uninstall manager. The
+separate Flatpak payload drops all three unmodified helpers and delegates
+updates and removal to Flatpak.
 
 For a Spark desktop app, set `build.spark.managedUpdateControls: true` in
 `electrobun.config.ts` to enable the template’s check, download, and restart

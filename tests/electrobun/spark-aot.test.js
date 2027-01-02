@@ -68,13 +68,15 @@ test(
       const run = (cmd, args) => spawnSync(cmd, args, { cwd: project, env, encoding: "utf8", timeout: 30000 });
       const success = (result) =>
         assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
-      function buildApp(optimize, thunder = true) {
+      function buildApp(optimize, thunder = true, treeshake, { managedUpdateControls, copy, release } = {}) {
         writeFixtureFile(
           join(project, "electrobun.config.ts"),
           `export default {
         app: { name: "Spark", identifier: "dev.electrobun.test.spark", version:"1.0.0" },
+        release: ${JSON.stringify(release ?? {})},
         build: {
-          spark: ${JSON.stringify({ entrypoint: "app.wasm", optimize })},
+          spark: ${JSON.stringify({ entrypoint: "app.wasm", optimize, treeshake, managedUpdateControls })},
+          copy: ${JSON.stringify(copy ?? {})},
           mac: { bundleThunder: ${thunder} },
           linux: { bundleThunder: ${thunder} },
         }
@@ -145,6 +147,101 @@ test(
         if (mac)
           success(run("/usr/bin/codesign", ["--verify", "--strict", "--deep", join(build, "Spark-dev.app")]));
       }
+      // A devkit controls eligibility. Exercise the exact helper arguments,
+      // all three hosts, full fallback on edit and failed analysis.
+      assert.match(buildApp(undefined, true, "true").stderr, /build.spark.treeshake must be a boolean/);
+      const oldKit = buildApp(undefined, true, true);
+      success(oldKit);
+      assert.match(oldKit.stderr, /devkit lacks Spark treeshake support/);
+      const helper = join(core, "spark-treeshake.mjs");
+      writeFixtureFile(
+        helper,
+        `
+          import { readFileSync } from "node:fs";
+          import { join } from "node:path";
+          const [modulePath, resources] = process.argv.slice(2);
+          if (modulePath !== join(process.cwd(), "app.wasm") || readFileSync(modulePath).length !== 8)
+            throw Error("missing guest");
+          const view = readFileSync(join(resources, "view.html"), "utf8");
+          if (view === "<main>UI</main>") process.exit(3);
+          if (view !== "<gpuview/>") {
+            console.error("requires full UI");
+            process.exit(2);
+          }
+        `,
+      );
+      const fullFiles = [
+        ...[host.core, host.native, host.asar].map((file) => join(bin, file)),
+        ...["preload-full.js", "preload-sandboxed.js"].map((file) => join(dir, "Resources", file)),
+      ];
+      const updater = ["bspatch", "zig-zstd"].map((file) => join(bin, file));
+      const manager = join(dir, "Resources/uninstall");
+      const checkDevTools = () => {
+        for (const file of [...updater, manager]) assert.equal(existsSync(file), false, file);
+      };
+      checkDevTools(); // An older kit still uses the dev channel.
+      for (const updateAuthority of ["none", "external", "direct"]) {
+        success(buildApp("releaseSmall", true, false, { release: { updateAuthority } }));
+        assert.ok(existsSync(manager));
+        for (const file of updater) assert.equal(existsSync(file), updateAuthority === "direct", file);
+      }
+      writeFixtureFile(join(project, "view.html"), "<main>UI</main>");
+      const missingUI = buildApp("releaseSmall", true, true);
+      success(missingUI);
+      assert.match(missingUI.stderr, /devkit lacks the selected Spark runner/);
+      assert.deepEqual(readFileSync(join(bin, "spark")), readFileSync(join(core, "hop")));
+      stub("hop-ui");
+      // build.copy targets Resources/app. Same-named assets must not change
+      // the files in Resources inspected by the selector and read at runtime.
+      writeFixtureFile(join(project, "style.css"), "main {}");
+      writeFixtureFile(join(project, "override.html"), "<gpuview/>");
+      writeFixtureFile(join(project, "override.css"), "view {}");
+      const copy = { "override.html": "view.html", "override.css": "style.css" };
+      const managed = { managedUpdateControls: true, release: { managed: { appId: "app_test" } } };
+      for (const optimize of ["releaseSmall", "releaseFast"]) {
+        success(buildApp(optimize, true, true, { ...managed, copy }));
+        checkDevTools();
+        const fast = optimize === "releaseFast";
+        assert.deepEqual(readFileSync(join(bin, "spark")), readFileSync(join(core, fast ? "hop-ui-fast" : "hop-ui")));
+        assert.equal(existsSync(guest), fast);
+        assert.equal(existsSync(join(dir, "Resources/main.wasm")), !fast);
+        for (const file of fullFiles) assert.ok(existsSync(file), file);
+        assert.equal(readFileSync(join(dir, "Resources/view.html"), "utf8"), "<main>UI</main>");
+        assert.equal(readFileSync(join(dir, "Resources/style.css"), "utf8"), "main {}");
+        assert.equal(readFileSync(join(dir, "Resources/app/view.html"), "utf8"), "<gpuview/>");
+        assert.equal(readFileSync(join(dir, "Resources/app/style.css"), "utf8"), "view {}");
+      }
+      stub("spark-compact");
+      stub("spark-compact-fast");
+      writeFixtureFile(join(project, "view.html"), "<gpuview/>");
+      const managedScene = buildApp("releaseSmall", true, true, managed);
+      success(managedScene);
+      assert.match(managedScene.stderr, /managed release updates/);
+      assert.deepEqual(readFileSync(join(bin, "spark")), readFileSync(join(core, "hop")));
+      for (const file of fullFiles) assert.ok(existsSync(file), file);
+      for (const optimize of ["releaseSmall", "releaseFast"]) {
+        writeFixtureFile(join(project, "view.html"), "<gpuview/>");
+        success(buildApp(optimize, true, true, { managedUpdateControls: true }));
+        checkDevTools();
+        const fast = optimize === "releaseFast";
+        assert.deepEqual(readFileSync(join(bin, "spark")), readFileSync(join(core, fast ? "spark-compact-fast" : "spark-compact")));
+        assert.ok(existsSync(join(bin, "launcher")));
+        assert.equal(existsSync(guest), fast);
+        assert.equal(existsSync(join(dir, "Resources/main.wasm")), !fast);
+        for (const file of fullFiles) assert.ok(!existsSync(file), file);
+        writeFixtureFile(join(project, "view.html"), "<main/>");
+        const fallback = buildApp(optimize, true, true);
+        success(fallback);
+        checkDevTools();
+        assert.match(fallback.stderr, /requires full UI/);
+        assert.deepEqual(readFileSync(join(bin, "spark")), readFileSync(join(core, fast ? "hop-fast" : "hop")));
+        for (const file of fullFiles) assert.ok(existsSync(file), file);
+      }
+      writeFixtureFile(helper, "throw Error('broken analyzer')");
+      assert.match(buildApp(undefined, true, true).stderr, /Spark treeshake analysis failed/);
+      success(buildApp("releaseSmall", false, true));
+      assert.deepEqual(readFileSync(join(bin, "spark")), readFileSync(join(core, "hop-ui")));
+      // Without opt-in neither this script nor its error should affect builds.
       writeFixtureFile(join(core, "spark-aot/compile.mjs"), "throw Error('broken compiler')");
       assert.match(buildApp("releaseFast").stderr, /Spark releaseFast compilation failed/);
       assert.equal(existsSync(join(dir, "Resources/main.wasm")), false);
