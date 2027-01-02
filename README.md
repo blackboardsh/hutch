@@ -487,6 +487,15 @@ Insights. Direct installers still include their uninstall manager. The
 separate Flatpak payload drops all three unmodified helpers and delegates
 updates and removal to Flatpak.
 
+For a standalone release, set `packageTarget: "portable"` under `build.mac`,
+`build.win` or `build.linux`. Hutch skips the self-extractor, uninstaller,
+update feed and update tools. The macOS output is a drag-and-drop DMG
+or the app itself with `createDmg: false`. For Windows, launch the EXE at
+the root of the portable folder. For Linux, run `./AppRun` or `./bin/launcher`
+and preserve symlinks and permissions when copying. Build Flatpak separately.
+Portable apps still use their usual data directories. Use a distinct app
+ID to isolate their data from an installed copy.
+
 For a Spark desktop app, set `build.spark.managedUpdateControls: true` in
 `electrobun.config.ts` to enable the template’s check, download, and restart
 controls. For Canary and Stable builds with `release.managed.appId` and

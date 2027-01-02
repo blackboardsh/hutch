@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -68,7 +69,8 @@ test(
       const run = (cmd, args) => spawnSync(cmd, args, { cwd: project, env, encoding: "utf8", timeout: 30000 });
       const success = (result) =>
         assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
-      function buildApp(optimize, thunder = true, treeshake, { managedUpdateControls, copy, release } = {}) {
+      function buildApp(optimize, thunder = true, treeshake, options = {}) {
+        const { managedUpdateControls, copy, release, packageTarget } = options;
         writeFixtureFile(
           join(project, "electrobun.config.ts"),
           `export default {
@@ -77,12 +79,12 @@ test(
         build: {
           spark: ${JSON.stringify({ entrypoint: "app.wasm", optimize, treeshake, managedUpdateControls })},
           copy: ${JSON.stringify(copy ?? {})},
-          mac: { bundleThunder: ${thunder} },
-          linux: { bundleThunder: ${thunder} },
+          mac: ${JSON.stringify({ bundleThunder: thunder, packageTarget, createDmg: false })},
+          linux: ${JSON.stringify({ bundleThunder: thunder, packageTarget })},
         }
       }`,
         );
-        return run(hutch, ["electrobun", "build", "--env=dev"]);
+        return run(hutch, ["electrobun", "build", packageTarget ? "--env=canary" : "--env=dev"]);
       }
       if (mac) {
         // The dev bundle must contain real signed code. A tiny Mach-O suffices.
@@ -107,6 +109,9 @@ test(
         writeFixtureFile(join(core, file), "#!/bin/sh\n# " + file + "\n");
         chmodSync(join(core, file), 0o755);
       };
+      if (!mac) stub("launcher");
+      // The portable test executes the launcher to verify the copied mode.
+      if (!mac) stub("launcher");
       stub("hop");
       assert.match(buildApp("fast").stderr, /build.spark.optimize must be releaseSmall or releaseFast/);
       success(buildApp());
@@ -210,6 +215,39 @@ test(
         assert.equal(readFileSync(join(dir, "Resources/style.css"), "utf8"), "main {}");
         assert.equal(readFileSync(join(dir, "Resources/app/view.html"), "utf8"), "<gpuview/>");
         assert.equal(readFileSync(join(dir, "Resources/app/style.css"), "utf8"), "view {}");
+      }
+      // Portable distributions own no update feed, even for projects that
+      // publish their regular installed builds through managed hosting.
+      success(buildApp("releaseSmall", true, true, { ...managed, packageTarget: "portable" }));
+      const artifacts = join(project, "artifacts");
+      const outputs = readdirSync(artifacts, { withFileTypes: true });
+      assert.equal(outputs.length, 1, "portable should not produce installer, patch, or update artifacts");
+      assert.ok(outputs[0].isDirectory());
+      assert.match(outputs[0].name, mac ? /-portable\.app$/ : /-portable$/);
+      const portable = join(artifacts, outputs[0].name, mac ? "Contents" : "");
+      const executables = join(portable, mac ? "MacOS" : "bin");
+      const resources = join(portable, "Resources");
+      success(run(join(executables, "launcher"), []));
+      if (mac) {
+        success(run("/usr/bin/codesign", ["--verify", "--deep", "--strict", join(artifacts, outputs[0].name)]));
+      } else {
+        assert.ok(!readdirSync(portable).some(name => name.endsWith(".desktop")));
+        assert.equal(readlinkSync(join(portable, "AppRun")), "bin/launcher");
+        success(run(join(portable, "AppRun"), []));
+      }
+      assert.deepEqual(readFileSync(join(executables, "spark")), readFileSync(join(core, "hop-ui")));
+      assert.deepEqual(readFileSync(join(resources, "main.wasm")), wasm);
+      for (const file of ["bspatch", "zig-zstd", "extractor"]) {
+        assert.equal(existsSync(join(executables, file)), false, file);
+      }
+      assert.equal(existsSync(join(resources, "uninstall")), false);
+      for (const file of ["build.json", "version.json"]) {
+        const metadata = JSON.parse(readFileSync(join(resources, file), "utf8"));
+        assert.equal(metadata.packageTarget, "portable", file);
+        assert.equal(metadata.updateAuthority, "none", file);
+        assert.ok(!("managedUpdateControls" in metadata), file);
+        assert.ok(!("managed" in metadata), file);
+        if (file === "version.json") assert.equal(metadata.baseUrl, "");
       }
       stub("spark-compact");
       stub("spark-compact-fast");

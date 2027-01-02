@@ -1293,6 +1293,11 @@ fn runBuild(ctx: *const Context, config: CommandContext) !void {
 
 fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
     // Validate the installed release settings before removing a usable build.
+    const distribution = distributionTarget(config) catch |err| {
+        if (err == error.PortableConflictsWithFlatpak)
+            ctx.writeStderr("hutch electrobun: build.linux.packageTarget \"portable\" and Flatpak require separate builds. Disable build.linux.flatpak.enabled or remove packageTarget.\n", .{});
+        return err;
+    };
     _ = try releaseFeedName(config.root);
     _ = try releaseUpdateProxy(config.root);
     if (try windowsSigningConfig(ctx, config)) |signing| {
@@ -1323,14 +1328,13 @@ fn runBuildUnlocked(ctx: *const Context, config: CommandContext) !void {
             // The launcher's standalone linker signature cannot seal the app's
             // Info.plist or resources. Seal the final dev bundle after hooks.
             const bundle = try appBundlePaths(ctx, config);
-            try runReleaseCommand(ctx, &.{ "/usr/bin/codesign", "--force", "--sign", "-", bundle.bundle_root }, ctx.project_root, null);
-            try runReleaseCommand(ctx, &.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", bundle.bundle_root }, ctx.project_root, null);
+            try sealLocalMacApp(ctx, bundle.bundle_root);
         }
         ctx.writeStdout("electrobun build complete: {s}\n", .{build_root});
         return;
     }
 
-    if (try packageTarget(config.root, builtin.os.tag)) |target| {
+    if (distribution) |target| {
         try packageExternal(ctx, config, target);
         try runHook(ctx, config, "postPackage", null);
         return;
@@ -1362,13 +1366,26 @@ fn packageTarget(root: std.json.Value, os: std.Target.Os.Tag) !?PackageTarget {
     const platform = getObjectFieldFromObject(build, switch (os) {
         .windows => "win",
         .macos => "mac",
+        .linux => "linux",
         else => return null,
     }) orelse return null;
     const value = platform.get("packageTarget") orelse return null;
     if (value != .string) return error.InvalidPackageTarget;
     const target = std.meta.stringToEnum(PackageTarget, value.string) orelse return error.InvalidPackageTarget;
-    if ((target == .pkg) != (os == .macos)) return error.InvalidPackageTarget;
+    if (target == .pkg and os != .macos) return error.InvalidPackageTarget;
+    if (target == .msix and os != .windows) return error.InvalidPackageTarget;
     return target;
+}
+
+fn distributionTarget(config: CommandContext) !?PackageTarget {
+    if (config.build_env == .dev) return null;
+    const target = try packageTarget(config.root, builtin.os.tag);
+    if (target == .portable and builtin.os.tag == .linux and flatpakEnabled(config.root)) return error.PortableConflictsWithFlatpak;
+    return target;
+}
+
+fn packageUpdateAuthority(target: PackageTarget) []const u8 {
+    return if (target == .portable) "none" else "external";
 }
 
 test "alternative package targets are explicit and platform-specific" {
@@ -1376,16 +1393,47 @@ test "alternative package targets are explicit and platform-specific" {
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{ "portable", "msix", "pkg", "unknown" }) |name| {
-        const json = try std.fmt.allocPrint(a, "{{\"build\":{{\"win\":{{\"packageTarget\":\"{s}\"}},\"mac\":{{\"packageTarget\":\"{s}\"}}}}}}", .{ name, name });
+        const json = try std.fmt.allocPrint(a, "{{\"build\":{{\"win\":{{\"packageTarget\":\"{s}\"}},\"mac\":{{\"packageTarget\":\"{s}\"}},\"linux\":{{\"packageTarget\":\"{s}\"}}}}}}", .{ name, name, name });
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
         if (std.mem.eql(u8, name, "portable") or std.mem.eql(u8, name, "msix")) {
             try std.testing.expectEqualStrings(name, @tagName((try packageTarget(root, .windows)).?));
         } else try std.testing.expectError(error.InvalidPackageTarget, packageTarget(root, .windows));
-        if (std.mem.eql(u8, name, "pkg")) {
-            try std.testing.expectEqual(PackageTarget.pkg, (try packageTarget(root, .macos)).?);
+        if (std.mem.eql(u8, name, "portable") or std.mem.eql(u8, name, "pkg")) {
+            try std.testing.expectEqualStrings(name, @tagName((try packageTarget(root, .macos)).?));
         } else try std.testing.expectError(error.InvalidPackageTarget, packageTarget(root, .macos));
-        try std.testing.expect(try packageTarget(root, .linux) == null);
+        if (std.mem.eql(u8, name, "portable")) {
+            try std.testing.expectEqual(PackageTarget.portable, (try packageTarget(root, .linux)).?);
+        } else try std.testing.expectError(error.InvalidPackageTarget, packageTarget(root, .linux));
+        try std.testing.expect(try distributionTarget(.{ .root = root, .raw_json = json, .build_env = .dev }) == null);
     }
+}
+
+test "portable scenes ignore the installed release feed and dev builds ignore packageTarget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"build":{"spark":{"treeshake":true,"managedUpdateControls":true},
+        \\"mac":{"packageTarget":"portable"},"linux":{"packageTarget":"portable"},
+        \\"win":{"packageTarget":"portable"}},"release":{"managed":{"appId":"example"}}}
+    ;
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    var config = CommandContext{ .root = root, .raw_json = json, .build_env = .canary };
+    try std.testing.expectEqual(PackageTarget.portable, (try distributionTarget(config)).?);
+    try std.testing.expect(try sparkSceneConflict(config) == null);
+    config.build_env = .dev;
+    try std.testing.expect(try distributionTarget(config) == null);
+    try std.testing.expectEqualStrings("managed release updates", (try sparkSceneConflict(config)).?);
+}
+
+test "a portable Linux release cannot silently discard an enabled Flatpak build" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"build":{"linux":{"packageTarget":"portable","flatpak":{"enabled":true}}}}
+    ;
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    try std.testing.expectError(error.PortableConflictsWithFlatpak, distributionTarget(.{ .root = root, .raw_json = json, .build_env = .canary }));
 }
 
 fn packageInput(ctx: *const Context, platform: std.json.ObjectMap, key: []const u8) ![]const u8 {
@@ -1406,7 +1454,7 @@ fn packageExternal(ctx: *const Context, config: CommandContext, target: PackageT
     const app = try artifactAppFileName(ctx, config);
     const a = ctx.allocator;
     switch (target) {
-        .portable => {
+        .portable => if (builtin.os.tag == .windows) {
             const filename = try std.mem.concat(a, u8, &.{ app, ".exe" });
             try copyPathWithin(ctx, bundle.bundle_root, try std.fs.path.join(a, &.{ bundle.exec_dir, launcherFileName() }), try safeOutputJoin(ctx, bundle.bundle_root, filename));
         },
@@ -1430,24 +1478,53 @@ fn packageExternal(ctx: *const Context, config: CommandContext, target: PackageT
     const artifacts = try artifactOutputRoot(ctx, config.root);
     try recreateDirWithin(ctx, ctx.project_root, artifacts);
     const filename = try std.fmt.allocPrint(a, "{s}-{s}{s}", .{ try installerPlatformPrefix(ctx, config), app, switch (target) {
-        .portable => "-portable",
+        .portable => if (builtin.os.tag == .macos)
+            (if (shouldCreateDmg(config)) "-portable.dmg" else "-portable.app")
+        else
+            "-portable",
         .msix => ".msix",
         .pkg => ".pkg",
     } });
     const output = try safeOutputJoin(ctx, artifacts, filename);
     switch (target) {
-        .portable, .msix => {
+        .portable => switch (builtin.os.tag) {
+            .macos => {
+                if (shouldCodesign(config)) {
+                    try signMacReleaseApp(ctx, config, bundle.bundle_root);
+                } else if (try getMainProcess(config.root) == .spark) {
+                    // Locally runnable without a developer identity. This does
+                    // not replace Developer ID signing for public distribution.
+                    try sealLocalMacApp(ctx, bundle.bundle_root);
+                }
+                if (shouldCreateDmg(config)) {
+                    const dmg = try createReleaseDmg(ctx, config, bundle);
+                    try copyPathWithin(ctx, artifacts, dmg, output);
+                } else {
+                    // Preserve signed nested frameworks and symlinks.
+                    try runReleaseCommand(ctx, &.{ "/usr/bin/ditto", bundle.bundle_root, output }, ctx.project_root, null);
+                }
+            },
+            .linux => {
+                try copyPathWithin(ctx, artifacts, bundle.bundle_root, output);
+                // A relative link keeps the folder relocatable. Create it
+                // after staging so the copy cannot duplicate the launcher.
+                const link = try safeOutputJoin(ctx, output, "AppRun");
+                try std.Io.Dir.cwd().symLink(ctx.io, "bin/launcher", link, .{});
+            },
+            .windows => {
+                if (try windowsSigningConfig(ctx, config)) |identity| try windows_signing.signBundle(windowsSigningRuntime(ctx), identity, bundle.build_root, bundle.bundle_root);
+                try copyPathWithin(ctx, artifacts, bundle.bundle_root, output);
+            },
+            else => return error.InvalidPackageTarget,
+        },
+        .msix => {
             const signing = try windowsSigningConfig(ctx, config);
             if (signing) |identity| try windows_signing.signBundle(windowsSigningRuntime(ctx), identity, bundle.build_root, bundle.bundle_root);
-            if (target == .portable) {
-                try copyPathWithin(ctx, artifacts, bundle.bundle_root, output);
-            } else {
-                // Partner Center signs Store submissions. Configured local
-                // signatures must match Identity Publisher in AppxManifest.
-                const tool = ctx.environ_map.get("ELECTROBUN_MAKEAPPX") orelse "makeappx.exe";
-                try runReleaseCommand(ctx, &.{ tool, "pack", "/d", bundle.bundle_root, "/p", output, "/o" }, ctx.project_root, null);
-                if (signing) |identity| try windows_signing.signFile(windowsSigningRuntime(ctx), identity, bundle.build_root, output);
-            }
+            // Partner Center signs Store submissions. Configured local
+            // signatures must match Identity Publisher in AppxManifest.
+            const tool = ctx.environ_map.get("ELECTROBUN_MAKEAPPX") orelse "makeappx.exe";
+            try runReleaseCommand(ctx, &.{ tool, "pack", "/d", bundle.bundle_root, "/p", output, "/o" }, ctx.project_root, null);
+            if (signing) |identity| try windows_signing.signFile(windowsSigningRuntime(ctx), identity, bundle.build_root, output);
         },
         .pkg => {
             const app_identity = ctx.environ_map.get("ELECTROBUN_DEVELOPER_ID") orelse return error.MissingDeveloperId;
@@ -1538,13 +1615,7 @@ fn prepareRelease(ctx: *const Context, config: CommandContext) !ReleaseState {
     else
         null;
 
-    if (shouldCodesign(config)) {
-        const entitlements_path = try writeEntitlementsFile(ctx, config);
-        try codesignBundle(ctx, config, bundle.bundle_root, entitlements_path);
-        if (shouldNotarize(ctx, config)) {
-            try notarizeAndStaple(ctx, bundle.bundle_root);
-        }
-    }
+    try signMacReleaseApp(ctx, config, bundle.bundle_root);
 
     if (try windowsSigningConfig(ctx, config)) |signing| {
         try windows_signing.signBundle(windowsSigningRuntime(ctx), signing, bundle.build_root, bundle.bundle_root);
@@ -2243,7 +2314,7 @@ fn writeVersionMetadata(
     if (try packageTarget(config.root, builtin.os.tag)) |target| {
         try object.put(ctx.allocator, "packageTarget", .{ .string = @tagName(target) });
         try object.put(ctx.allocator, "baseUrl", .{ .string = "" });
-        try object.put(ctx.allocator, "updateAuthority", .{ .string = if (target == .portable) "none" else "external" });
+        try object.put(ctx.allocator, "updateAuthority", .{ .string = packageUpdateAuthority(target) });
     } else {
         try object.put(ctx.allocator, "baseUrl", .{ .string = try releaseBaseUrl(ctx, config.root) });
         if (try releaseFeedName(config.root)) |feed| try object.put(ctx.allocator, "feedName", .{ .string = feed });
@@ -3068,6 +3139,8 @@ fn installLinuxBundleAssets(ctx: *const Context, config: CommandContext, bundle:
         }
     }
 
+    // No extractor will resolve Exec=launcher to an installed path.
+    if (try distributionTarget(config) == .portable) return;
     const app = getObjectField(config.root, "app") orelse return error.InvalidConfig;
     const app_name = try getAppName(ctx, config.root);
     const description = getStringFieldFromObject(app, "description") orelse app_name;
@@ -3905,6 +3978,26 @@ fn notarizationAccepted(allocator: std.mem.Allocator, response: []const u8) !boo
     return std.ascii.eqlIgnoreCase(status, "Accepted");
 }
 
+fn sealLocalMacApp(ctx: *const Context, app: []const u8) !void {
+    try runReleaseCommand(ctx, &.{ "/usr/bin/codesign", "--force", "--sign", "-", app }, ctx.project_root, null);
+    try runReleaseCommand(ctx, &.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", app }, ctx.project_root, null);
+}
+
+fn signMacReleaseApp(ctx: *const Context, config: CommandContext, app: []const u8) !void {
+    if (!shouldCodesign(config)) return;
+    try codesignBundle(ctx, config, app, try writeEntitlementsFile(ctx, config));
+    if (shouldNotarize(ctx, config)) try notarizeAndStaple(ctx, app);
+}
+
+fn createReleaseDmg(ctx: *const Context, config: CommandContext, bundle: AppBundlePaths) ![]const u8 {
+    const path = try createDmg(ctx, config, bundle);
+    if (shouldCodesign(config)) {
+        try codesignDmg(ctx, path);
+        if (shouldNotarize(ctx, config)) try notarizeAndStaple(ctx, path);
+    }
+    return path;
+}
+
 fn finishRelease(ctx: *const Context, config: CommandContext, state: ReleaseState) !void {
     var installer_path: ?[]const u8 = null;
     switch (builtin.os.tag) {
@@ -3912,20 +4005,10 @@ fn finishRelease(ctx: *const Context, config: CommandContext, state: ReleaseStat
             // Expanded bundles were already signed/notarized before their
             // update archive was captured. Do not mutate that finalized app.
             if (shouldCodesign(config) and !try expandedMacosBundle(config.root)) {
-                const entitlements_path = try writeEntitlementsFile(ctx, config);
-                try codesignBundle(ctx, config, state.bundle.bundle_root, entitlements_path);
-                if (shouldNotarize(ctx, config)) {
-                    try notarizeAndStaple(ctx, state.bundle.bundle_root);
-                }
+                try signMacReleaseApp(ctx, config, state.bundle.bundle_root);
             }
             if (shouldCreateDmg(config)) {
-                installer_path = try createDmg(ctx, config, state.bundle);
-                if (shouldCodesign(config)) {
-                    try codesignDmg(ctx, installer_path.?);
-                    if (shouldNotarize(ctx, config)) {
-                        try notarizeAndStaple(ctx, installer_path.?);
-                    }
-                }
+                installer_path = try createReleaseDmg(ctx, config, state.bundle);
             }
         },
         .windows => {
@@ -7402,10 +7485,12 @@ fn sparkSceneConflict(config: CommandContext) !?[]const u8 {
     if (getObjectField(root, "insights") != null) return "Insights";
     // Template opt-in alone cannot activate sparkManagedUpdateIdentity.
     // Preserve the full host whenever an actual release is configured.
-    if (releaseManagedConfig(root) != null) return "managed release updates";
-    if (getObjectField(root, "release")) |release| {
-        const base_url = getStringFieldFromObject(release, "baseUrl") orelse "";
-        if (base_url.len != 0 or release.contains("feedName") or release.contains("updateProxy")) return "release updates";
+    if (try distributionTarget(config) == null) {
+        if (releaseManagedConfig(root) != null) return "managed release updates";
+        if (getObjectField(root, "release")) |release| {
+            const base_url = getStringFieldFromObject(release, "baseUrl") orelse "";
+            if (base_url.len != 0 or release.contains("feedName") or release.contains("updateProxy")) return "release updates";
+        }
     }
     if (bundleUsesCef(root) or bundleUsesWgpu(root) or getBoolFieldFromObject(build, "useAsar")) return "CEF, WGPU or ASAR";
     if (getObjectFieldFromObject(build, "views")) |views| {
@@ -7732,7 +7817,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     }
 
     try launch_associations.write(ctx.allocator, ctx.io, builtin.os.tag, config.root, bundle.resources_dir);
-    const external = if (config.build_env == .dev) null else try packageTarget(config.root, builtin.os.tag);
+    const external = try distributionTarget(config);
     // Stage the actual guest first so watch builds can promote or demote
     // the host on any edit, without compiling the same source twice.
     const compact = switch (main_process) {
@@ -7744,7 +7829,7 @@ fn buildBundledElectrobunApp(ctx: *const Context, config: CommandContext) !void 
     // even when its update authority is external or disabled.
     const trim_dev = config.build_env == .dev and try sparkTreeshakeEnabled(config.root);
     if (external == null and !trim_dev) try copyBundledUninstallManager(ctx, bundle, platform_paths);
-    const include_tools = if (external == .portable) blk: {
+    const include_tools = if (external == .portable and builtin.os.tag == .windows) blk: {
         const setting = platformBuildObject(config.root).?.get("portableUpdateTools") orelse break :blk false;
         if (setting != .bool) return error.InvalidPortableUpdateTools;
         break :blk setting.bool;
@@ -12399,10 +12484,15 @@ fn bundledRuntimeMetadataJson(
     );
     try metadata.put(ctx.allocator, "availableRenderers", .{ .array = available_renderers });
     try metadata.put(ctx.allocator, "buildEnvironment", .{ .string = buildEnvironmentName(config.build_env) });
-    try metadata.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
-    if (try sparkManagedUpdateIdentity(ctx, config, main_process)) |identity| {
-        try metadata.put(ctx.allocator, "managed", identity);
-        try metadata.put(ctx.allocator, "managedUpdateControls", .{ .bool = true });
+    if (try distributionTarget(config)) |target| {
+        try metadata.put(ctx.allocator, "packageTarget", .{ .string = @tagName(target) });
+        try metadata.put(ctx.allocator, "updateAuthority", .{ .string = packageUpdateAuthority(target) });
+    } else {
+        try metadata.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
+        if (try sparkManagedUpdateIdentity(ctx, config, main_process)) |identity| {
+            try metadata.put(ctx.allocator, "managed", identity);
+            try metadata.put(ctx.allocator, "managedUpdateControls", .{ .bool = true });
+        }
     }
     if (getObjectField(config.root, "insights")) |settings| {
         var insights = try managedPublicMetadata(ctx, settings);
@@ -12489,8 +12579,14 @@ fn writeBundledRuntimeMetadata(
     try version_metadata.put(ctx.allocator, "name", .{ .string = app_name });
     try version_metadata.put(ctx.allocator, "identifier", .{ .string = identifier });
     try version_metadata.put(ctx.allocator, "baseUrl", .{ .string = "" });
-    try version_metadata.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
-    if (releaseManagedConfig(config.root)) |managed| try version_metadata.put(ctx.allocator, "managed", try managedPublicMetadata(ctx, managed));
+    // postBuild and postWrap see the same update policy as the finalized app.
+    if (try distributionTarget(config)) |target| {
+        try version_metadata.put(ctx.allocator, "packageTarget", .{ .string = @tagName(target) });
+        try version_metadata.put(ctx.allocator, "updateAuthority", .{ .string = packageUpdateAuthority(target) });
+    } else {
+        try version_metadata.put(ctx.allocator, "updateAuthority", .{ .string = try releaseUpdateAuthority(config.root) });
+        if (releaseManagedConfig(config.root)) |managed| try version_metadata.put(ctx.allocator, "managed", try managedPublicMetadata(ctx, managed));
+    }
     const version_json = try std.json.Stringify.valueAlloc(ctx.allocator, std.json.Value{ .object = version_metadata }, .{});
 
     try std.Io.Dir.cwd().writeFile(ctx.io, .{
