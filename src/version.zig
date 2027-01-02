@@ -1,4 +1,4 @@
-pub const version = "0.32.0-canary.17";
+pub const version = "0.32.0-canary.18";
 
 /// The Cottontail release this Hutch release was built and tested with.
 /// Internal config/bundling helpers and explicitly selected experimental
